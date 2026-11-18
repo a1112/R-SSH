@@ -658,9 +658,11 @@ mod tests {
 
         async fn check_server_key(
             &mut self,
-            server_public_key: &ssh_key::PublicKey,
+            identity: &russh::keys::PublicKeyOrCertificate,
         ) -> Result<bool, Self::Error> {
-            Ok(server_public_key == &self.0)
+            Ok(
+                matches!(identity, russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } if key == &self.0),
+            )
         }
     }
 

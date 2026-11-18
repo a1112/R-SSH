@@ -11,6 +11,7 @@ pub(super) struct FixtureHandler {
     sftp_root: PathBuf,
     channels: HashMap<ChannelId, Channel<Msg>>,
     shells: HashSet<ChannelId>,
+    sftp_channels: HashSet<ChannelId>,
     shell_buffers: HashMap<ChannelId, Vec<u8>>,
     remote_forwards: HashMap<(String, u32), RemoteForwardTask>,
     pub(super) tasks: ChildTaskTracker,
@@ -45,6 +46,7 @@ impl FixtureHandler {
             sftp_root,
             channels: HashMap::new(),
             shells: HashSet::new(),
+            sftp_channels: HashSet::new(),
             shell_buffers: HashMap::new(),
             remote_forwards: HashMap::new(),
             tasks,
@@ -78,8 +80,9 @@ impl server::Handler for FixtureHandler {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        public_key: &ssh_key::PublicKey,
+        verified: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth, Self::Error> {
+        let public_key = verified.public_key;
         if let Some(delay) = self.authentication_delay {
             tokio::time::sleep(delay).await;
         }
@@ -123,8 +126,9 @@ impl server::Handler for FixtureHandler {
     async fn channel_open_session(
         &mut self,
         channel: Channel<Msg>,
+        reply: server::ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         if let Some(delay) = self.channel_open_delay {
             tokio::time::sleep(delay).await;
         }
@@ -134,7 +138,8 @@ impl server::Handler for FixtureHandler {
         if let Some(drop_delay) = self.never_finish_child_drop_delay.take() {
             let _ = self.tasks.spawn(NeverFinishChild { drop_delay });
         }
-        Ok(true)
+        reply.accept().await;
+        Ok(())
     }
 
     async fn channel_close(
@@ -144,7 +149,21 @@ impl server::Handler for FixtureHandler {
     ) -> Result<(), Self::Error> {
         self.channels.remove(&channel);
         self.shells.remove(&channel);
+        self.sftp_channels.remove(&channel);
         self.shell_buffers.remove(&channel);
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if self.sftp_channels.remove(&channel) {
+            // OpenSSH scp checks the subsystem exit status after the final
+            // SFTP response. The stream handles EOF and channel close.
+            session.exit_status_request(channel, 0)?;
+        }
         Ok(())
     }
 
@@ -310,6 +329,7 @@ impl server::Handler for FixtureHandler {
                 .remove(&channel)
                 .ok_or(russh::Error::Inconsistent)?;
             let sftp = SandboxedSftpSession::new(&self.sftp_root);
+            self.sftp_channels.insert(channel.id());
             session.channel_success(channel.id())?;
             let _ = self.tasks.spawn(async move {
                 russh_sftp::server::run(channel.into_stream(), sftp).await;
@@ -327,8 +347,9 @@ impl server::Handler for FixtureHandler {
         port_to_connect: u32,
         _originator_address: &str,
         _originator_port: u32,
+        reply: server::ChannelOpenHandle,
         _session: &mut Session,
-    ) -> Result<bool, Self::Error> {
+    ) -> Result<(), Self::Error> {
         let endpoint = u16::try_from(port_to_connect)
             .ok()
             .and_then(|port| LoopbackEndpoint::new(host_to_connect, port).ok());
@@ -348,13 +369,16 @@ impl server::Handler for FixtureHandler {
             },
         );
         if let Some(mut target) = connection {
+            reply.accept().await;
             let _ = self.tasks.spawn(async move {
                 let mut channel = channel.into_stream();
                 let _ = tokio::io::copy_bidirectional(&mut channel, &mut target).await;
                 let _ = channel.shutdown().await;
             });
+        } else {
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
         }
-        Ok(accepted)
+        Ok(())
     }
 
     async fn tcpip_forward(

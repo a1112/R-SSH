@@ -1,189 +1,167 @@
+mod openssh;
+mod options;
+mod terminal;
+
+use std::{
+    io::{self, IsTerminal, Read},
+    sync::mpsc::{self, SyncSender, TrySendError},
+    time::Duration,
+};
+
+use options::{Options, Pty, Tool};
 use rssh_ssh::{
-    RusshChannelOpener, SshAuthMethod, SshChannelConnector, SshConnectRequest, SshInputEvent,
-    SshSessionConfig, SshSessionStartup, SshShellConnector, run_connected_shell_with_events,
-    ssh_input_event_channel,
+    HostKeyChallenge, HostKeyDecision, RusshChannelOpener, RusshHostKeyPolicy, SecretPrompt,
+    SecretPromptKind, SshAuthMethod, SshConnectRequest, SshInputEvent, SshSessionConfig,
+    SshSessionStartup, run_split_shell_with_stdio, ssh_input_event_channel,
 };
 use rssh_types::TerminalSize;
-use std::io::Read;
-use std::path::PathBuf;
 
-const HELP: &str = "rssh [--known-hosts FILE] [-p PORT] [-i KEY | --password] USER@HOST [COMMAND ...]\n\nNative SSH trial. Default authentication: agent. Unknown/changed keys are rejected.\nCommands run through a remote PTY; stdin/stdout are streamed in both directions.\nInteractive input currently uses the host console's cooked mode.\nOpenSSH config, scp/sftp and forwarding CLI options are not implemented.";
-
-#[derive(Debug)]
-struct Options {
-    host: String,
-    user: String,
-    port: u16,
-    known_hosts: PathBuf,
-    auth: SshAuthMethod,
-    command: Vec<String>,
+fn read_stdin(sender: &SyncSender<SshInputEvent>) {
+    let mut input = io::stdin().lock();
+    let mut bytes = [0; 8192];
+    loop {
+        let event = match input.read(&mut bytes) {
+            Ok(0) => SshInputEvent::Eof,
+            Ok(n) => SshInputEvent::Data(bytes[..n].to_vec()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => SshInputEvent::Error(e.to_string()),
+        };
+        let done = matches!(event, SshInputEvent::Eof | SshInputEvent::Error(_));
+        if sender.send(event).is_err() || done {
+            break;
+        }
+    }
 }
 
-fn parse(args: Vec<String>) -> Result<Option<Options>, String> {
-    if args.as_slice() == ["--help"] || args.as_slice() == ["-h"] {
-        println!("{HELP}");
-        return Ok(None);
-    }
-    if args.as_slice() == ["--version"] {
-        println!("rssh {} (SSH-only trial)", env!("CARGO_PKG_VERSION"));
-        return Ok(None);
-    }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let mut known_hosts = home.map(|p| PathBuf::from(p).join(".ssh/known_hosts"));
-    let mut port = 22;
-    let mut auth = SshAuthMethod::Agent;
-    let mut auth_selected = false;
-    let mut iter = args.into_iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "-p" => {
-                port = iter
-                    .next()
-                    .ok_or("-p requires a port")?
-                    .parse::<u16>()
-                    .map_err(|_| "invalid port")?;
-                if port == 0 {
-                    return Err("port must be nonzero".into());
-                }
-            }
-            "--known-hosts" => {
-                known_hosts = Some(iter.next().ok_or("--known-hosts requires a file")?.into());
-            }
-            "-i" | "--password" => {
-                if auth_selected {
-                    return Err("select only one authentication method".into());
-                }
-                auth_selected = true;
-                auth = if arg == "-i" {
-                    SshAuthMethod::private_key(
-                        iter.next().ok_or("-i requires a key file")?,
-                        None::<String>,
-                    )
-                    .map_err(|e| format!("{e:?}"))?
-                } else {
-                    SshAuthMethod::PasswordPrompt
-                };
-            }
-            _ if arg.starts_with('-') => return Err(format!("unknown option: {arg}")),
-            _ => {
-                let (user, host) = arg.split_once('@').ok_or("destination must be USER@HOST")?;
-                if user.is_empty() || host.is_empty() {
-                    return Err("empty user or host".into());
-                }
-                return Ok(Some(Options {
-                    host: host.into(),
-                    user: user.into(),
-                    port,
-                    known_hosts: known_hosts.ok_or("home unavailable; supply --known-hosts")?,
-                    auth,
-                    command: iter.collect(),
-                }));
+fn send_resizes(
+    sender: &SyncSender<SshInputEvent>,
+    mut previous: TerminalSize,
+    stop: &mpsc::Receiver<()>,
+) {
+    while let Err(mpsc::RecvTimeoutError::Timeout) = stop.recv_timeout(Duration::from_millis(100)) {
+        if let Some(size) = terminal::size()
+            && size != previous
+        {
+            match sender.try_send(SshInputEvent::Resize(size)) {
+                Ok(()) => previous = size,
+                Err(TrySendError::Disconnected(_)) => break,
+                Err(TrySendError::Full(_)) => {}
             }
         }
     }
-    Err(format!("missing destination\n{HELP}"))
 }
 
-fn run(options: Options) -> Result<u8, String> {
-    let config = SshSessionConfig::try_new(
-        options.host,
-        options.port,
-        options.user,
-        TerminalSize::new(80, 24),
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    let mut request = SshConnectRequest::new(config, options.auth);
-    if !options.command.is_empty() {
-        request = request.with_startup(
-            SshSessionStartup::command(options.command).map_err(|e| format!("{e:?}"))?,
-        );
+fn run_native(options: Options) -> Result<u8, String> {
+    let command = options.remote_command()?;
+    let stdin_tty = io::stdin().is_terminal();
+    let pty = match options.pty {
+        Pty::Auto => command.is_empty() && stdin_tty,
+        Pty::Force => true,
+        Pty::Disable => false,
+    };
+    let size = terminal::size().unwrap_or(TerminalSize::new(80, 24));
+    let (user, host) = options
+        .destination()?
+        .rsplit_once('@')
+        .ok_or("missing SSH username")?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let config = SshSessionConfig::try_new(host, options.port.unwrap_or(22), user, size)
+        .map_err(|e| e.to_string())?;
+    let mut request = SshConnectRequest::new(config, options.auth.unwrap_or(SshAuthMethod::Agent));
+    if !command.is_empty() {
+        request =
+            request.with_startup(SshSessionStartup::command(command).map_err(|e| e.to_string())?);
     }
+    let known_hosts = options
+        .known_hosts
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(std::env::home_dir)
+                .map(|home| home.join(".ssh/known_hosts"))
+        })
+        .ok_or("home unavailable; supply --known-hosts")?;
     let opener = RusshChannelOpener::default()
-        .with_known_hosts_path(options.known_hosts)
-        .with_secret_provider(|prompt: rssh_ssh::SecretPrompt| async move {
-            rpassword::prompt_password(format!("{} {:?}: ", prompt.username, prompt.kind)).ok()
-        });
-    let session = SshChannelConnector::new(opener)
-        .connect(request)
-        .map_err(|e| e.to_string())?;
-    let (sender, receiver) = ssh_input_event_channel(32);
-    // Do not join a blocked console read after the remote closes. The process
-    // exits after the SSH pumps have completed their own cancellation/cleanup.
-    std::thread::spawn(move || {
-        let mut input = std::io::stdin().lock();
-        let mut bytes = [0; 8192];
-        loop {
-            let event = match input.read(&mut bytes) {
-                Ok(0) => SshInputEvent::Eof,
-                Ok(n) => SshInputEvent::Data(bytes[..n].to_vec()),
-                Err(e) => SshInputEvent::Error(e.to_string()),
+        .with_known_hosts_path(&known_hosts)
+        .with_host_key_policy(RusshHostKeyPolicy::Prompt)
+        .with_host_key_verifier(|challenge: HostKeyChallenge| async move {
+            eprintln!(
+                "rssh: {:?} host key for {}:{} ({} {}). Check the fingerprint with the server administrator.",
+                challenge.status, challenge.host, challenge.port, challenge.algorithm, challenge.fingerprint
+            );
+            HostKeyDecision::Reject
+        })
+        .with_secret_provider(|prompt: SecretPrompt| async move {
+            let label = match prompt.kind {
+                SecretPromptKind::Password => "Password",
+                SecretPromptKind::PrivateKeyPassphrase => "Key passphrase",
             };
-            let done = matches!(event, SshInputEvent::Eof | SshInputEvent::Error(_));
-            if sender.send(event).is_err() || done {
-                break;
+            match rpassword::prompt_password(format!("{label} for {}: ", prompt.username)) {
+                Ok(secret) => Some(secret),
+                Err(error) => {
+                    eprintln!("rssh: could not read the terminal prompt: {error}");
+                    None
+                }
             }
-        }
-    });
-    let outcome = run_connected_shell_with_events(session, receiver, &mut std::io::stdout().lock())
+        });
+    let term = std::env::var("TERM")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "xterm-256color".into());
+    let channel = opener
+        .open_channel_with_pty(request, pty.then_some(term.as_str()))
         .map_err(|e| e.to_string())?;
-    Ok(if outcome.result.exit_signal.is_some() {
-        255
-    } else {
-        outcome
-            .result
-            .exit_status
-            .and_then(|status| u8::try_from(status).ok())
-            .unwrap_or(255)
+    let (reader, writer) = channel.into_read_writer();
+    let _raw = (pty && stdin_tty)
+        .then(terminal::RawMode::enter)
+        .transpose()
+        .map_err(|e| format!("terminal raw mode: {e}"))?;
+    let (sender, receiver) = ssh_input_event_channel(32);
+    let input_sender = sender.clone();
+    // A remote command can exit while the console or a pipe is still open.
+    // The CLI process owns this blocking reader until exit.
+    std::thread::spawn(move || read_stdin(&input_sender));
+    let outcome = std::thread::scope(|scope| {
+        let (stop, stopped) = mpsc::channel();
+        if pty && stdin_tty {
+            scope.spawn(move || send_resizes(&sender, size, &stopped));
+        }
+        let result = run_split_shell_with_stdio(
+            Box::new(reader),
+            Box::new(writer),
+            receiver,
+            &mut io::stdout().lock(),
+            Some(&mut io::stderr().lock()),
+        );
+        drop(stop);
+        result
     })
+    .map_err(|e| e.to_string())?;
+    if outcome.result.exit_signal.is_some() {
+        return Ok(255);
+    }
+    Ok(outcome
+        .result
+        .exit_status
+        .and_then(|status| u8::try_from(status).ok())
+        .unwrap_or(255))
 }
 
 fn main() -> std::process::ExitCode {
-    match parse(std::env::args().skip(1).collect()).and_then(|options| options.map_or(Ok(0), run)) {
+    let result = options::parse(std::env::args_os().skip(1)).and_then(|opt| match opt {
+        None => Ok(0),
+        Some(options) if options.system || options.tool != Tool::Ssh => openssh::run(&options),
+        Some(options) => run_native(options),
+    });
+    match result {
         Ok(code) => std::process::ExitCode::from(code),
         Err(error) => {
             eprintln!("rssh: {error}");
             std::process::ExitCode::from(255)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn args(values: &[&str]) -> Vec<String> {
-        values.iter().map(|s| (*s).into()).collect()
-    }
-    #[test]
-    fn rejects_ambiguous_auth_invalid_ports_and_unknown_options() {
-        for values in [
-            vec!["-p", "0", "u@h"],
-            vec!["--password", "-i", "key", "u@h"],
-            vec!["-o", "StrictHostKeyChecking=no", "u@h"],
-            vec!["@host"],
-            vec!["user@"],
-        ] {
-            assert!(parse(args(&values)).is_err());
-        }
-    }
-    #[test]
-    fn preserves_remote_command_and_explicit_connection_settings() {
-        let options = parse(args(&[
-            "--known-hosts",
-            "hosts",
-            "-p",
-            "2222",
-            "-i",
-            "key",
-            "user@host",
-            "printf",
-            "%s",
-            "hello world",
-        ]))
-        .unwrap()
-        .unwrap();
-        assert_eq!(options.port, 2222);
-        assert_eq!(options.known_hosts, PathBuf::from("hosts"));
-        assert_eq!(options.command, ["printf", "%s", "hello world"]);
-        assert!(matches!(options.auth, SshAuthMethod::PrivateKey { .. }));
     }
 }

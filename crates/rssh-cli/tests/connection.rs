@@ -1,6 +1,6 @@
 use rssh_test_support::{
     ChildGuard,
-    ssh::{CommandResponse, HermeticSshServer},
+    ssh::{CommandResponse, HermeticSshServer, SshEvent},
 };
 use std::process::Command;
 use std::time::Duration;
@@ -26,7 +26,7 @@ fn native_cli_returns_remote_output_and_exit_status() {
     let server = HermeticSshServer::builder()
         .command(
             "'trial-status'",
-            CommandResponse::status(b"ssh-only-trial\n", b"", 42),
+            CommandResponse::status(b"ssh-only-trial\0\r\n", vec![0xff; 17_000], 42),
         )
         .start(DEADLINE)
         .unwrap();
@@ -40,7 +40,14 @@ fn native_cli_returns_remote_output_and_exit_status() {
         "stderr={}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(output.stdout, b"ssh-only-trial\n");
+    assert_eq!(output.stdout, b"ssh-only-trial\0\r\n");
+    assert_eq!(output.stderr, vec![0xff; 17_000]);
+    assert!(
+        !server
+            .events()
+            .iter()
+            .any(|e| matches!(e, SshEvent::Pty { .. }))
+    );
     server.stop(DEADLINE).unwrap();
 }
 
@@ -54,6 +61,25 @@ fn native_cli_rejects_an_unknown_host_key() {
         .unwrap();
     assert_eq!(output.status.code(), Some(255));
     assert!(output.stdout.is_empty());
-    assert!(!output.stderr.is_empty());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(message.contains("Unknown host key") && message.contains("SHA256:"));
+    assert!(
+        !server
+            .events()
+            .iter()
+            .any(|e| matches!(e, SshEvent::PublicKeyAuth { .. }))
+    );
+    server.stop(DEADLINE).unwrap();
+}
+
+#[test]
+fn native_cli_reports_a_refused_exec_request() {
+    let server = HermeticSshServer::start(DEADLINE).unwrap();
+    let output = ChildGuard::spawn(command(&server), DEADLINE)
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(255));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("rejected the exec request"));
     server.stop(DEADLINE).unwrap();
 }

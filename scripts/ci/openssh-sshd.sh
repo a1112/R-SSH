@@ -74,8 +74,9 @@ LogLevel ERROR
 EOF
 
 "$SSHD" -t -f "$STATE_DIR/sshd_config"
+# OpenSSH releases differ in the case used to print configuration keywords.
 EFFECTIVE_CONFIG=$("$SSHD" -T -f "$STATE_DIR/sshd_config" \
-  -C "user=$USER_NAME,host=localhost,addr=127.0.0.1")
+  -C "user=$USER_NAME,host=localhost,addr=127.0.0.1" | LC_ALL=C tr '[:upper:]' '[:lower:]')
 grep -qx 'permituserrc no' <<<"$EFFECTIVE_CONFIG"
 grep -qx 'disableforwarding yes' <<<"$EFFECTIVE_CONFIG"
 grep -qx 'passwordauthentication no' <<<"$EFFECTIVE_CONFIG"

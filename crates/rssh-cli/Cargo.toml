@@ -11,9 +11,18 @@ name = "rssh"
 path = "src/main.rs"
 
 [dependencies]
+lexopt = "0.3"
 rssh-ssh = { path = "../rssh-ssh" }
 rssh-types = { path = "../rssh-types" }
 rpassword = "7"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["termios"] }
+signal-hook = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+crossterm_winapi = "0.9"
+winapi = { version = "0.3", features = ["wincon"] }
 
 [dev-dependencies]
 rssh-test-support = { path = "../rssh-test-support" }

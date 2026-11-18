@@ -1,4 +1,4 @@
-name: Windows repository boundary
+name: SSH workspace
 on:
   push:
     branches: [main]
@@ -15,5 +15,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace --all-targets -j 2
       - run: cargo build --locked -j 2
+  unix:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Linux OpenSSH fixture
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y openssh-client openssh-server
+          sudo install -d -m 0755 /run/sshd
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --all-targets
+      - run: cargo build --release --locked
+      - run: python3 scripts/ci/openssh-cli.py target/release/rssh

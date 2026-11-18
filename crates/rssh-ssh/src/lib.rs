@@ -2,7 +2,10 @@ use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 use rssh_types::TerminalSize;
 
+mod known_hosts;
 mod russh_client;
+
+pub use known_hosts::RusshKnownHosts;
 
 const REDACTED_SECRET: &str = "<redacted>";
 
@@ -10,9 +13,9 @@ pub use russh_client::{
     LazyRusshRuntime, RusshAuthOutcome, RusshAuthPlan, RusshAuthRequest, RusshChannelOpener,
     RusshChannelStartupPlan, RusshChannelStartupRequest, RusshClientHandler, RusshConnectPlan,
     RusshConnectionCancellation, RusshDirectTcpIpOpenPlan, RusshForwardCancellation,
-    RusshForwardDeadlines, RusshHostKeyPolicy, RusshKnownHosts, RusshPrivateKeyAuth,
-    RusshRemoteTcpIpForward, RusshRemoteTcpIpForwardPlan, RusshRuntimeConfig, RusshRuntimeHandle,
-    RusshSshChannel,
+    RusshForwardDeadlines, RusshHostKeyPolicy, RusshPrivateKeyAuth, RusshRemoteTcpIpForward,
+    RusshRemoteTcpIpForwardPlan, RusshRuntimeConfig, RusshRuntimeHandle, RusshSshChannel,
+    encode_posix_remote_command,
 };
 
 /// The kind of secret requested while establishing a native SSH session.
@@ -659,6 +662,12 @@ pub trait SshShellConnector {
     ) -> Result<Box<dyn SshShellSession>, SshSessionError>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SshOutputStream {
+    Stdout,
+    Stderr,
+}
+
 pub trait SshShellReader: Send {
     /// Reads bytes from the remote shell channel into `buffer`.
     ///
@@ -686,6 +695,21 @@ pub trait SshShellReader: Send {
         } else {
             self.read(buffer).map(Some)
         }
+    }
+
+    /// Reads one chunk and identifies its SSH output stream. The default
+    /// preserves a legacy reader's drain-on-close behavior. Native backends
+    /// can observe cancellation while waiting for the next packet.
+    ///
+    /// # Errors
+    ///
+    /// Returns channel read errors.
+    fn read_output(
+        &mut self,
+        buffer: &mut [u8],
+        _cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<(usize, SshOutputStream)>, SshSessionError> {
+        Ok(Some((self.read(buffer)?, SshOutputStream::Stdout)))
     }
 
     /// Returns the final remote status observed while draining the channel.
@@ -1246,10 +1270,26 @@ pub fn run_connected_shell_with_events(
 /// Returns [`SshSessionError`] for input events, channel I/O, output I/O, or
 /// channel shutdown failures.
 pub fn run_split_shell_with_events(
+    reader: Box<dyn SshShellReader>,
+    writer: Box<dyn SshShellWriter>,
+    input: SshInputEventReceiver,
+    output: &mut dyn std::io::Write,
+) -> Result<SshSessionOutcome, SshSessionError> {
+    run_split_shell_with_stdio(reader, writer, input, output, None)
+}
+
+/// Runs both channel pumps, routing SSH extended data type 1 to `stderr`
+/// when supplied. Passing `None` preserves the combined terminal stream.
+///
+/// # Errors
+///
+/// Returns channel, local I/O, and shutdown errors.
+pub fn run_split_shell_with_stdio(
     mut reader: Box<dyn SshShellReader>,
     mut writer: Box<dyn SshShellWriter>,
     input: SshInputEventReceiver,
     output: &mut dyn std::io::Write,
+    stderr: Option<&mut dyn std::io::Write>,
 ) -> Result<SshSessionOutcome, SshSessionError> {
     let cancellation = SshCancellation::new();
     let writer_cancellation = cancellation.clone();
@@ -1261,6 +1301,9 @@ pub fn run_split_shell_with_events(
             }))
             .unwrap_or_else(|_| Err(SshSessionError::new("SSH input pump panicked")));
             let closed_on_error = input_result.is_err();
+            if closed_on_error {
+                writer_cancellation.cancel();
+            }
             let emergency_close_result = closed_on_error.then(|| writer.close());
             (
                 writer,
@@ -1271,7 +1314,13 @@ pub fn run_split_shell_with_events(
         });
 
         let mut output_bytes = 0;
-        let output_result = copy_session_to_output(reader.as_mut(), output, &mut output_bytes);
+        let output_result = copy_session_to_output(
+            reader.as_mut(),
+            output,
+            stderr,
+            &mut output_bytes,
+            &cancellation,
+        );
         cancellation.cancel();
         let Ok((mut writer, input_result, closed_on_error, emergency_close_result)) =
             input_pump.join()
@@ -1385,20 +1434,26 @@ fn copy_input_to_legacy_session(
 fn copy_session_to_output(
     reader: &mut dyn SshShellReader,
     output: &mut dyn std::io::Write,
+    mut stderr: Option<&mut dyn std::io::Write>,
     output_bytes: &mut u64,
+    cancellation: &SshCancellation,
 ) -> Result<(), SshSessionError> {
     let mut buffer = [0; 8192];
     loop {
-        let count = reader.read(&mut buffer)?;
+        let Some((count, stream)) = reader.read_output(&mut buffer, cancellation.flag())? else {
+            return Ok(());
+        };
         if count == 0 {
             return Ok(());
         }
 
-        output
-            .write_all(&buffer[..count])
+        let sink: &mut dyn std::io::Write = match (&mut stderr, stream) {
+            (Some(sink), SshOutputStream::Stderr) => &mut **sink,
+            _ => &mut *output,
+        };
+        sink.write_all(&buffer[..count])
             .map_err(|error| SshSessionError::new(error.to_string()))?;
-        output
-            .flush()
+        sink.flush()
             .map_err(|error| SshSessionError::new(error.to_string()))?;
         *output_bytes = (*output_bytes).saturating_add(count as u64);
     }
@@ -2326,6 +2381,56 @@ mod tests {
     }
 
     #[test]
+    fn known_hosts_honors_revocation_multiple_pins_and_hashed_endpoints() {
+        let home = rssh_test_support::TempHome::new().unwrap();
+        let store = RusshKnownHosts::new(home.path().join("known_hosts"));
+        let key = test_public_key();
+        let other = test_public_key_alt();
+        let public = key.to_openssh().unwrap();
+        let alternate = other.to_openssh().unwrap();
+        // This OpenSSH hash identifies example.com on the default port.
+        let hashed = "|1|O33ESRMWPVkMYIwJ1Uw+n877jTo=|nuuC5vEqXlEZ/8BXQR7m619W6Ak=";
+        std::fs::write(
+            store.path(),
+            format!("{hashed}\t{public}\r\n{hashed} {alternate}\n"),
+        )
+        .unwrap();
+        assert!(store.matches("EXAMPLE.com", 22, &key).unwrap());
+        assert!(store.matches("example.com", 22, &other).unwrap());
+        assert!(!store.matches("example.com", 2200, &key).unwrap());
+        std::fs::write(store.path(), format!("  # comment\n{hashed} {public}\n@revoked *,!safe.test {public}\nsafe.test {public}\n")).unwrap();
+        assert!(store.matches("example.com", 22, &key).is_err());
+        assert!(store.learn("example.com", 22, &key).is_err());
+        assert!(store.matches("safe.test", 22, &key).unwrap());
+        assert!(!store.matches("new.test", 22, &other).unwrap());
+    }
+
+    #[test]
+    fn concurrent_first_connections_store_only_one_pin() {
+        let home = rssh_test_support::TempHome::new().unwrap();
+        let store = RusshKnownHosts::new(home.path().join("known_hosts"));
+        let barrier = std::sync::Barrier::new(2);
+        let keys = [test_public_key(), test_public_key_alt()];
+        let results = std::thread::scope(|scope| {
+            let workers = keys.each_ref().map(|key| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    store.learn("fixture", 2222, key)
+                })
+            });
+            workers.map(|worker| worker.join().unwrap().is_ok())
+        });
+        assert_ne!(results[0], results[1]);
+        assert_eq!(
+            std::fs::read_to_string(store.path())
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn russh_handler_accepts_known_host_key_from_configured_store() {
         let path = temp_known_hosts_path("handler");
         let _ = std::fs::remove_file(&path);
@@ -2341,7 +2446,10 @@ mod tests {
             .build()
             .unwrap();
         let accepted = runtime
-            .block_on(russh::client::Handler::check_server_key(&mut handler, &key))
+            .block_on(russh::client::Handler::check_server_key(
+                &mut handler,
+                &key.clone().into(),
+            ))
             .unwrap();
 
         assert!(accepted);
@@ -2364,7 +2472,10 @@ mod tests {
             .build()
             .unwrap();
         let accepted = runtime
-            .block_on(russh::client::Handler::check_server_key(&mut handler, &key))
+            .block_on(russh::client::Handler::check_server_key(
+                &mut handler,
+                &key.clone().into(),
+            ))
             .unwrap();
 
         assert!(accepted);
@@ -2398,7 +2509,10 @@ mod tests {
             .build()
             .unwrap();
         let accepted = runtime
-            .block_on(russh::client::Handler::check_server_key(&mut handler, &key))
+            .block_on(russh::client::Handler::check_server_key(
+                &mut handler,
+                &key.clone().into(),
+            ))
             .unwrap();
 
         assert!(accepted);
@@ -2442,7 +2556,7 @@ mod tests {
             let accepted = runtime
                 .block_on(russh::client::Handler::check_server_key(
                     &mut handler,
-                    &changed_key,
+                    &changed_key.clone().into(),
                 ))
                 .unwrap();
 

@@ -523,16 +523,15 @@ impl russh_sftp::server::Handler for SandboxedSftpSession {
     }
 
     async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
-        let relative = Self::relative_path(&path)?;
-        let resolved = self.resolve_existing(&path)?;
-        if !resolved.starts_with(&self.canonical_root) {
-            return Err(StatusCode::PermissionDenied);
-        }
-        let virtual_path = if relative.as_os_str().is_empty() {
-            "/".to_owned()
-        } else {
-            format!("/{}", relative.to_string_lossy().replace('\\', "/"))
+        // scp canonicalizes a new directory before its first mkdir request.
+        let resolved = match self.resolve_existing(&path) {
+            Err(StatusCode::NoSuchFile) => self.resolve_for_create(&path)?,
+            result => result?,
         };
+        let relative = resolved
+            .strip_prefix(&self.canonical_root)
+            .map_err(|_| StatusCode::PermissionDenied)?;
+        let virtual_path = format!("/{}", relative.to_string_lossy().replace('\\', "/"));
         Ok(Name {
             id,
             files: vec![SftpFile::dummy(virtual_path)],
@@ -657,9 +656,11 @@ mod tests {
 
         async fn check_server_key(
             &mut self,
-            server_public_key: &russh::keys::ssh_key::PublicKey,
+            identity: &russh::keys::PublicKeyOrCertificate,
         ) -> Result<bool, Self::Error> {
-            Ok(server_public_key == &self.0)
+            Ok(
+                matches!(identity, russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } if key == &self.0),
+            )
         }
     }
 

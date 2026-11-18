@@ -20,9 +20,11 @@ impl client::Handler for ExpectedHostKey {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::ssh_key::PublicKey,
+        identity: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(server_public_key == &self.0)
+        Ok(
+            matches!(identity, russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } if key == &self.0),
+        )
     }
 }
 
@@ -911,9 +913,11 @@ impl client::Handler for ForwardingClient {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::ssh_key::PublicKey,
+        identity: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(server_public_key == &self.host_key)
+        Ok(
+            matches!(identity, russh::keys::PublicKeyOrCertificate::PublicKey { key, .. } if key == &self.host_key),
+        )
     }
 
     async fn server_channel_open_forwarded_tcpip(
@@ -923,8 +927,10 @@ impl client::Handler for ForwardingClient {
         _connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
+        reply: client::ChannelOpenHandle,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
+        reply.accept().await;
         tokio::spawn(async move {
             while let Some(message) = channel.wait().await {
                 match message {

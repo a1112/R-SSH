@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     future::Future,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Write},
     net::TcpStream,
     path::{Path, PathBuf},
     pin::Pin,
@@ -12,13 +12,14 @@ use std::{
     time::Duration,
 };
 
+use bytes::{Buf, Bytes};
 use tokio::io::AsyncWriteExt;
 
 use crate::{
     AsyncHostKeyVerifier, HostKeyChallenge, HostKeyStatus, HostKeyVerifier, REDACTED_SECRET,
-    SecretPrompt, SecretProvider, SshAuthMethod, SshChannel, SshChannelOpenPlan, SshChannelOpener,
-    SshConnectRequest, SshConnectionPhase, SshExitSignal, SshSessionError, SshSessionResult,
-    SshSessionStartup, SshShellReader, SshShellWriter,
+    RusshKnownHosts, SecretPrompt, SecretProvider, SshAuthMethod, SshChannel, SshChannelOpenPlan,
+    SshChannelOpener, SshConnectRequest, SshConnectionPhase, SshExitSignal, SshOutputStream,
+    SshSessionError, SshSessionResult, SshSessionStartup, SshShellReader, SshShellWriter,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,81 +30,6 @@ pub enum RusshHostKeyPolicy {
     Prompt,
     TrustOnFirstUse,
     AcceptUnknown,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RusshKnownHosts {
-    path: PathBuf,
-}
-
-impl RusshKnownHosts {
-    #[must_use]
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
-    }
-
-    #[must_use]
-    pub fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-
-    /// Checks whether `key` matches the recorded host key for `host:port`.
-    ///
-    /// # Errors
-    ///
-    /// Returns russh key errors when the known-hosts file cannot be parsed or
-    /// contains a changed key for the same host and algorithm.
-    pub fn matches(
-        &self,
-        host: &str,
-        port: u16,
-        key: &russh::keys::ssh_key::PublicKey,
-    ) -> Result<bool, russh::keys::Error> {
-        russh::keys::known_hosts::check_known_hosts_path(host, port, key, &self.path)
-    }
-
-    /// Records `key` for `host:port` in this known-hosts file.
-    ///
-    /// # Errors
-    ///
-    /// Returns russh key errors when the file cannot be created or written.
-    pub fn learn(
-        &self,
-        host: &str,
-        port: u16,
-        key: &russh::keys::ssh_key::PublicKey,
-    ) -> Result<(), russh::keys::Error> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .append(true)
-            .create(true)
-            .open(&self.path)?;
-        let mut needs_newline = false;
-        if file.seek(SeekFrom::End(-1)).is_ok() {
-            let mut last_byte = [0; 1];
-            file.read_exact(&mut last_byte)?;
-            needs_newline = last_byte[0] != b'\n';
-        }
-
-        file.seek(SeekFrom::End(0))?;
-        if needs_newline {
-            file.write_all(b"\n")?;
-        }
-
-        if port == 22 {
-            write!(file, "{host} ")?;
-        } else {
-            write!(file, "[{host}]:{port} ")?;
-        }
-        file.write_all(key.to_openssh()?.as_bytes())?;
-        file.write_all(b"\n")?;
-
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -348,6 +274,60 @@ pub enum RusshChannelStartupRequest {
     },
 }
 
+impl RusshChannelStartupRequest {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::RequestPty { .. } => "PTY",
+            Self::RequestShell => "shell",
+            Self::Exec { .. } => "exec",
+        }
+    }
+
+    async fn send(
+        &self,
+        channel: &russh::Channel<russh::client::Msg>,
+    ) -> Result<(), SshSessionError> {
+        match self {
+            RusshChannelStartupRequest::RequestPty {
+                term,
+                columns,
+                rows,
+                pixel_width,
+                pixel_height,
+            } => {
+                channel
+                    .request_pty(
+                        true,
+                        term,
+                        *columns,
+                        *rows,
+                        *pixel_width,
+                        *pixel_height,
+                        &[],
+                    )
+                    .await
+                    .map_err(|error| {
+                        SshSessionError::new(format!("SSH PTY request failed: {error}"))
+                    })?;
+            }
+            RusshChannelStartupRequest::RequestShell => {
+                channel.request_shell(true).await.map_err(|error| {
+                    SshSessionError::new(format!("SSH shell request failed: {error}"))
+                })?;
+            }
+            RusshChannelStartupRequest::Exec { command } => {
+                channel
+                    .exec(true, command.as_bytes())
+                    .await
+                    .map_err(|error| {
+                        SshSessionError::new(format!("SSH exec request failed: {error}"))
+                    })?;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RusshChannelStartupPlan {
     requests: Vec<RusshChannelStartupRequest>,
@@ -356,11 +336,15 @@ pub struct RusshChannelStartupPlan {
 impl RusshChannelStartupPlan {
     #[must_use]
     pub fn from_open_plan(open_plan: &SshChannelOpenPlan) -> Self {
+        Self::with_terminal(open_plan, Some("xterm-256color"))
+    }
+
+    fn with_terminal(open_plan: &SshChannelOpenPlan, terminal: Option<&str>) -> Self {
         let mut requests = Vec::new();
 
-        if let Some(size) = open_plan.pty_size {
+        if let (Some(size), Some(term)) = (open_plan.pty_size, terminal) {
             requests.push(RusshChannelStartupRequest::RequestPty {
-                term: "xterm-256color".to_owned(),
+                term: term.to_owned(),
                 columns: u32::from(size.columns),
                 rows: u32::from(size.rows),
                 pixel_width: 0,
@@ -383,13 +367,59 @@ impl RusshChannelStartupPlan {
         Self { requests }
     }
 
+    async fn start_and_confirm(
+        &self,
+        channel: &mut russh::Channel<russh::client::Msg>,
+    ) -> Result<VecDeque<russh::ChannelMsg>, SshSessionError> {
+        let mut queued = VecDeque::new();
+        let mut bytes = 0;
+        for request in self.requests() {
+            request.send(channel).await?;
+            loop {
+                match channel.wait().await {
+                    Some(russh::ChannelMsg::Success) => break,
+                    Some(russh::ChannelMsg::Failure) => {
+                        return Err(SshSessionError::new(format!(
+                            "SSH server rejected the {} request",
+                            request.name()
+                        )));
+                    }
+                    Some(russh::ChannelMsg::Close) | None => {
+                        return Err(SshSessionError::new(format!(
+                            "SSH channel closed before confirming the {} request",
+                            request.name()
+                        )));
+                    }
+                    Some(message) => {
+                        // A server may send output before its reply. Bound both
+                        // payload and metadata while startup is pending.
+                        if let russh::ChannelMsg::Data { data }
+                        | russh::ChannelMsg::ExtendedData { data, .. } = &message
+                        {
+                            bytes += data.len();
+                        }
+                        if bytes > 2 * 1024 * 1024 || queued.len() >= 1024 {
+                            return Err(SshSessionError::new(
+                                "excessive SSH data before startup confirmation",
+                            ));
+                        }
+                        queued.push_back(message);
+                    }
+                }
+            }
+        }
+        Ok(queued)
+    }
+
     #[must_use]
     pub fn requests(&self) -> &[RusshChannelStartupRequest] {
         &self.requests
     }
 }
 
-fn encode_posix_remote_command(arguments: &[String]) -> String {
+/// Quotes literal argv for a POSIX remote login shell.
+#[must_use]
+pub fn encode_posix_remote_command(arguments: &[String]) -> String {
     arguments
         .iter()
         .map(|argument| {
@@ -1183,9 +1213,8 @@ impl RusshChannelOpener {
     ///
     /// # Errors
     ///
-    /// Returns [`SshSessionError`] when authentication fails or when the
-    /// requested authentication branch is not wired into the native russh
-    /// adapter yet.
+    /// Returns [`SshSessionError`] for rejected credentials, cancelled prompts
+    /// or transport failures.
     pub async fn authenticate_async(
         &self,
         handle: &mut russh::client::Handle<RusshClientHandler>,
@@ -1505,11 +1534,12 @@ impl RusshChannelOpener {
     }
 
     /// Sends the planned PTY, shell, or exec requests to an opened russh
-    /// session channel.
+    /// session channel. The caller receives the server replies on the channel.
+    /// [`Self::open_channel_with_pty`] also waits for server confirmation.
     ///
     /// # Errors
     ///
-    /// Returns [`SshSessionError`] when a planned channel startup request fails.
+    /// Returns [`SshSessionError`] when sending a startup request fails.
     pub async fn start_channel_async(
         &self,
         channel: &russh::Channel<russh::client::Msg>,
@@ -1517,43 +1547,7 @@ impl RusshChannelOpener {
     ) -> Result<(), SshSessionError> {
         tokio::time::timeout(self.operation_timeout, async {
             for request in startup_plan.requests() {
-                match request {
-                    RusshChannelStartupRequest::RequestPty {
-                        term,
-                        columns,
-                        rows,
-                        pixel_width,
-                        pixel_height,
-                    } => {
-                        channel
-                            .request_pty(
-                                true,
-                                term,
-                                *columns,
-                                *rows,
-                                *pixel_width,
-                                *pixel_height,
-                                &[],
-                            )
-                            .await
-                            .map_err(|error| {
-                                SshSessionError::new(format!("SSH PTY request failed: {error}"))
-                            })?;
-                    }
-                    RusshChannelStartupRequest::RequestShell => {
-                        channel.request_shell(true).await.map_err(|error| {
-                            SshSessionError::new(format!("SSH shell request failed: {error}"))
-                        })?;
-                    }
-                    RusshChannelStartupRequest::Exec { command } => {
-                        channel
-                            .exec(true, command.as_bytes())
-                            .await
-                            .map_err(|error| {
-                                SshSessionError::new(format!("SSH exec request failed: {error}"))
-                            })?;
-                    }
-                }
+                request.send(channel).await?;
             }
 
             Ok::<(), SshSessionError>(())
@@ -1754,28 +1748,6 @@ pub struct RusshClientHandler {
     forward_deadlines: Option<RusshForwardDeadlines>,
 }
 
-fn known_hosts_contains_endpoint(path: &Path, host: &str, port: u16) -> bool {
-    let endpoint = if port == 22 {
-        host.to_owned()
-    } else {
-        format!("[{host}]:{port}")
-    };
-    let Ok(contents) = std::fs::read_to_string(path) else {
-        return false;
-    };
-
-    contents
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .any(|hosts| {
-            hosts.split(',').any(|candidate| {
-                candidate == endpoint
-                    || (port == 22 && candidate == host)
-                    || (port == 22 && candidate == format!("[{host}]:22"))
-            })
-        })
-}
-
 impl RusshClientHandler {
     #[must_use]
     pub const fn accepts_unknown_host_keys(&self) -> bool {
@@ -1788,43 +1760,37 @@ impl russh::client::Handler for RusshClientHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::ssh_key::PublicKey,
+        identity: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        let russh::keys::PublicKeyOrCertificate::PublicKey {
+            key: server_public_key,
+            ..
+        } = identity
+        else {
+            return Ok(false);
+        };
         let (Some(host), Some(port)) = (self.host.as_deref(), self.port) else {
             return Ok(false);
         };
 
-        let (status, known_hosts) = if let Some(path) = &self.known_hosts_path {
-            let known_hosts = RusshKnownHosts::new(path.clone());
-            let status = match known_hosts.matches(host, port, server_public_key) {
-                Ok(true) => HostKeyStatus::Known,
-                Ok(false) => {
-                    if known_hosts_contains_endpoint(path, host, port) {
-                        HostKeyStatus::Changed
-                    } else {
-                        HostKeyStatus::Unknown
-                    }
-                }
-                Err(russh::keys::Error::KeyChanged { .. }) => HostKeyStatus::Changed,
-                Err(_) => return Ok(false),
-            };
-            (status, Some(known_hosts))
-        } else {
-            let status =
-                match russh::keys::known_hosts::check_known_hosts(host, port, server_public_key) {
-                    Ok(true) => HostKeyStatus::Known,
-                    Ok(false) => HostKeyStatus::Unknown,
-                    Err(russh::keys::Error::KeyChanged { .. }) => HostKeyStatus::Changed,
-                    Err(_) => return Ok(false),
-                };
-            (status, None)
+        let path = self
+            .known_hosts_path
+            .clone()
+            .or_else(|| std::env::home_dir().map(|home| home.join(".ssh/known_hosts")));
+        let Some(path) = path else { return Ok(false) };
+        let known_hosts = RusshKnownHosts::new(path);
+        let status = match known_hosts.matches(host, port, server_public_key) {
+            Ok(true) => HostKeyStatus::Known,
+            Ok(false) => HostKeyStatus::Unknown,
+            Err(russh::keys::Error::KeyChanged { .. }) => HostKeyStatus::Changed,
+            Err(error) => return Err(error.into()),
         };
 
         if status == HostKeyStatus::Known {
             return Ok(true);
         }
         let challenge = || {
-            let mut challenge = HostKeyChallenge::new(
+            HostKeyChallenge::new(
                 host,
                 port,
                 server_public_key.algorithm().to_string(),
@@ -1832,11 +1798,8 @@ impl russh::client::Handler for RusshClientHandler {
                     .fingerprint(russh::keys::HashAlg::Sha256)
                     .to_string(),
                 status,
-            );
-            if let Some(path) = &self.known_hosts_path {
-                challenge = challenge.with_known_hosts_path(path.clone());
-            }
-            challenge
+            )
+            .with_known_hosts_path(known_hosts.path())
         };
         // A changed key must never be accepted by an interactive prompt or by
         // the permissive unknown-key policy. This protects an existing trust
@@ -1856,9 +1819,9 @@ impl russh::client::Handler for RusshClientHandler {
             RusshHostKeyPolicy::RejectUnknown => Ok(false),
             RusshHostKeyPolicy::AcceptUnknown => Ok(true),
             RusshHostKeyPolicy::TrustOnFirstUse => {
-                let Some(known_hosts) = known_hosts else {
+                if self.known_hosts_path.is_none() {
                     return Ok(false);
-                };
+                }
                 known_hosts
                     .learn(host, port, server_public_key)
                     .map_err(russh::Error::from)?;
@@ -1873,9 +1836,9 @@ impl russh::client::Handler for RusshClientHandler {
                     return Ok(false);
                 }
                 if decision.stores() {
-                    let Some(known_hosts) = known_hosts else {
+                    if self.known_hosts_path.is_none() {
                         return Ok(false);
-                    };
+                    }
                     known_hosts
                         .learn(host, port, server_public_key)
                         .map_err(russh::Error::from)?;
@@ -1892,6 +1855,7 @@ impl russh::client::Handler for RusshClientHandler {
         connected_port: u32,
         _originator_address: &str,
         _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
         _session: &mut russh::client::Session,
     ) -> Result<(), Self::Error> {
         let Some(forward) = self
@@ -1900,7 +1864,9 @@ impl russh::client::Handler for RusshClientHandler {
             .find(|forward| forward.matches_connected_endpoint(connected_address, connected_port))
             .cloned()
         else {
-            channel.close().await?;
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
             return Ok(());
         };
         let cancellation = self.forward_cancellation.clone().unwrap_or_default();
@@ -1915,7 +1881,6 @@ impl russh::client::Handler for RusshClientHandler {
 
         tokio::spawn(async move {
             let _task_guard = task_guard;
-            let mut channel_stream = channel.into_stream();
             let (target_host, target_port) = forward.target();
             if let Ok(mut local_stream) =
                 run_forward_startup(&cancellation, deadlines.startup, async {
@@ -1929,13 +1894,17 @@ impl russh::client::Handler for RusshClientHandler {
                 })
                 .await
             {
+                reply.accept().await;
+                let mut channel_stream = channel.into_stream();
                 tokio::select! {
                     biased;
                     () = cancellation.cancelled() => {}
                     _ = tokio::io::copy_bidirectional(&mut channel_stream, &mut local_stream) => {}
                 }
+                let _ = tokio::time::timeout(deadlines.shutdown, channel_stream.shutdown()).await;
+            } else {
+                reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
             }
-            let _ = tokio::time::timeout(deadlines.shutdown, channel_stream.shutdown()).await;
         });
 
         Ok(())
@@ -2322,7 +2291,9 @@ impl RusshSshChannel {
 pub struct RusshChannelReader {
     read_half: russh::ChannelReadHalf,
     runtime: Arc<tokio::runtime::Runtime>,
-    pending_read: VecDeque<u8>,
+    pending_read: Bytes,
+    pending_stream: SshOutputStream,
+    startup_messages: VecDeque<russh::ChannelMsg>,
     result: SshSessionResult,
     finished: bool,
     inactivity_timeout: Option<Duration>,
@@ -2338,7 +2309,9 @@ impl RusshChannelReader {
         Self {
             read_half,
             runtime,
-            pending_read: VecDeque::new(),
+            pending_read: Bytes::new(),
+            pending_stream: SshOutputStream::Stdout,
+            startup_messages: VecDeque::new(),
             result: SshSessionResult::default(),
             finished: false,
             inactivity_timeout,
@@ -2347,16 +2320,9 @@ impl RusshChannelReader {
 
     fn fill_from_pending(&mut self, buffer: &mut [u8]) -> usize {
         let count = buffer.len().min(self.pending_read.len());
-        for slot in buffer.iter_mut().take(count) {
-            if let Some(byte) = self.pending_read.pop_front() {
-                *slot = byte;
-            }
-        }
+        buffer[..count].copy_from_slice(&self.pending_read[..count]);
+        self.pending_read.advance(count);
         count
-    }
-
-    fn queue_read_bytes(&mut self, bytes: &[u8]) {
-        self.pending_read.extend(bytes);
     }
 
     fn read_blocking(&mut self, buffer: &mut [u8]) -> Result<usize, SshSessionError> {
@@ -2384,28 +2350,32 @@ impl RusshChannelReader {
 
         loop {
             let runtime = Arc::clone(&self.runtime);
-            let selected = match self.inactivity_timeout {
-                Some(inactivity_timeout) => runtime
-                    .block_on(async {
-                        tokio::time::timeout(
-                            inactivity_timeout,
-                            select_read_or_cancellation(
-                                self.read_half.wait(),
-                                wait_for_write_cancellation(cancelled),
-                            ),
-                        )
-                        .await
-                    })
-                    .map_err(|_| {
-                        SshSessionError::new(format!(
-                            "SSH channel read inactivity deadline exceeded after \
+            let selected = if let Some(queued) = self.startup_messages.pop_front() {
+                Some(Some(queued))
+            } else {
+                match self.inactivity_timeout {
+                    Some(inactivity_timeout) => runtime
+                        .block_on(async {
+                            tokio::time::timeout(
+                                inactivity_timeout,
+                                select_read_or_cancellation(
+                                    self.read_half.wait(),
+                                    wait_for_write_cancellation(cancelled),
+                                ),
+                            )
+                            .await
+                        })
+                        .map_err(|_| {
+                            SshSessionError::new(format!(
+                                "SSH channel read inactivity deadline exceeded after \
                              {inactivity_timeout:?}"
-                        ))
-                    })?,
-                None => runtime.block_on(select_read_or_cancellation(
-                    self.read_half.wait(),
-                    wait_for_write_cancellation(cancelled),
-                )),
+                            ))
+                        })?,
+                    None => runtime.block_on(select_read_or_cancellation(
+                        self.read_half.wait(),
+                        wait_for_write_cancellation(cancelled),
+                    )),
+                }
             };
             let Some(message) = selected else {
                 return Ok(None);
@@ -2413,15 +2383,16 @@ impl RusshChannelReader {
             match message.map_or(RusshReadAction::Finished, |message| {
                 apply_channel_message(&mut self.result, message)
             }) {
-                RusshReadAction::Data(data) => {
-                    self.queue_read_bytes(&data);
+                RusshReadAction::Data(stream, data) if !data.is_empty() => {
+                    self.pending_read = data;
+                    self.pending_stream = stream;
                     return Ok(Some(self.fill_from_pending(buffer)));
                 }
                 RusshReadAction::Finished => {
                     self.finished = true;
                     return Ok(Some(0));
                 }
-                RusshReadAction::Continue => {}
+                RusshReadAction::Continue | RusshReadAction::Data(..) => {}
             }
         }
     }
@@ -2429,7 +2400,7 @@ impl RusshChannelReader {
 
 #[derive(Debug, PartialEq, Eq)]
 enum RusshReadAction {
-    Data(Vec<u8>),
+    Data(SshOutputStream, Bytes),
     Continue,
     Finished,
 }
@@ -2439,8 +2410,9 @@ fn apply_channel_message(
     message: russh::ChannelMsg,
 ) -> RusshReadAction {
     match message {
-        russh::ChannelMsg::Data { data } | russh::ChannelMsg::ExtendedData { data, .. } => {
-            RusshReadAction::Data(data.to_vec())
+        russh::ChannelMsg::Data { data } => RusshReadAction::Data(SshOutputStream::Stdout, data),
+        russh::ChannelMsg::ExtendedData { data, ext: 1 } => {
+            RusshReadAction::Data(SshOutputStream::Stderr, data)
         }
         russh::ChannelMsg::ExitStatus { exit_status } => {
             result.exit_status = Some(exit_status);
@@ -2507,6 +2479,16 @@ impl SshShellReader for RusshChannelReader {
 
     fn session_result(&self) -> SshSessionResult {
         self.result.clone()
+    }
+
+    fn read_output(
+        &mut self,
+        buffer: &mut [u8],
+        cancelled: &AtomicBool,
+    ) -> Result<Option<(usize, SshOutputStream)>, SshSessionError> {
+        Ok(self
+            .read_cancellable_blocking(buffer, cancelled)?
+            .map(|n| (n, self.pending_stream)))
     }
 }
 
@@ -2813,22 +2795,38 @@ impl SshChannelOpener for RusshChannelOpener {
         &mut self,
         request: SshConnectRequest,
     ) -> Result<Self::Channel, SshSessionError> {
+        self.open_channel_with_pty(request, Some("xterm-256color"))
+    }
+}
+
+impl RusshChannelOpener {
+    /// Opens a verified and authenticated shell or command. A terminal name
+    /// requests a PTY. Passing `None` provides byte-transparent pipes.
+    ///
+    /// # Errors
+    ///
+    /// Returns connection, authentication, or channel request errors.
+    pub fn open_channel_with_pty(
+        &self,
+        request: SshConnectRequest,
+        terminal: Option<&str>,
+    ) -> Result<RusshSshChannel, SshSessionError> {
         let plan = self.connect_plan(&request);
-        let startup_plan = plan.channel_startup_plan();
+        let startup_plan =
+            RusshChannelStartupPlan::with_terminal(plan.channel_open_plan(), terminal);
         let runtime = self.runtime_handle_or_create()?;
 
         let operation_timeout = self.operation_timeout;
         let connection_cancellation = self.connection_cancellation.clone();
-        let (handle, channel) = runtime.runtime.block_on(async {
+        let (handle, channel, early_messages) = runtime.runtime.block_on(async {
             let operation = async {
                 tokio::time::timeout(operation_timeout, async {
                     let mut handle = self.connect_async(request).await?;
                     self.authenticate_async(&mut handle, plan.auth_plan())
                         .await?;
-                    let channel = self.open_session_channel_async(&handle).await?;
-                    self.start_channel_async(&channel, &startup_plan).await?;
-
-                    Ok::<_, SshSessionError>((handle, channel))
+                    let mut channel = self.open_session_channel_async(&handle).await?;
+                    let early_messages = startup_plan.start_and_confirm(&mut channel).await?;
+                    Ok::<_, SshSessionError>((handle, channel, early_messages))
                 })
                 .await
                 .map_err(|_| {
@@ -2851,12 +2849,14 @@ impl SshChannelOpener for RusshChannelOpener {
         })?;
         self.report_phase(SshConnectionPhase::Connected);
 
-        Ok(RusshSshChannel::new_with_inactivity_timeout(
+        let mut channel = RusshSshChannel::new_with_inactivity_timeout(
             channel,
             handle,
             Arc::clone(&runtime.runtime),
             self.channel_inactivity_timeout,
-        ))
+        );
+        channel.reader.startup_messages = early_messages;
+        Ok(channel)
     }
 }
 
@@ -2986,7 +2986,10 @@ mod tests {
         let close_action = apply_channel_message(&mut result, russh::ChannelMsg::Close);
 
         assert_eq!(status_action, RusshReadAction::Continue);
-        assert_eq!(data_action, RusshReadAction::Data(b"late output".to_vec()));
+        assert_eq!(
+            data_action,
+            RusshReadAction::Data(SshOutputStream::Stdout, Bytes::from_static(b"late output"))
+        );
         assert_eq!(close_action, RusshReadAction::Finished);
         assert_eq!(result.exit_status, Some(23));
         assert_eq!(result.exit_signal, None);
