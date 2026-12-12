@@ -927,6 +927,7 @@ mod tests {
         env,
         ffi::OsStr,
         io::{self, Seek, SeekFrom, Write},
+        path::PathBuf,
         process::{Command, Stdio},
         sync::{Arc, Barrier},
         thread,
@@ -935,13 +936,15 @@ mod tests {
 
     use super::{
         CAPTURE_LIMIT, CaptureFile, ChildGuard, ChildGuardError, CleanupClock, CleanupOutcome,
-        CleanupTarget, EXPLICIT_TERMINATION_GRACE, bounded_cleanup, build_completed_capture_error,
-        build_observation_error, build_timeout_error, command_redactions,
-        explicit_termination_grace, global_reaper, read_bounded,
+        CleanupTarget, EXPLICIT_TERMINATION_GRACE, POLL_INTERVAL, bounded_cleanup,
+        build_completed_capture_error, build_observation_error, build_timeout_error,
+        command_redactions, explicit_termination_grace, global_reaper, read_bounded,
     };
     use crate::{TempHome, platform_marker_command};
 
     const HELPER_MODE: &str = "RSSH_TEST_HELPER_MODE";
+    const HELPER_POLL_RELEASE: &str = "RSSH_TEST_HELPER_POLL_RELEASE";
+    const POLL_TEST_TIMEOUT: Duration = Duration::from_secs(10);
 
     #[derive(Clone, Copy)]
     enum WaitAction {
@@ -1041,11 +1044,27 @@ mod tests {
 
     #[test]
     fn child_process_helper() {
-        if let Ok("environment") = env::var(HELPER_MODE).as_deref() {
-            let home = env::var_os("HOME").expect("HOME is set");
-            let userprofile = env::var_os("USERPROFILE").expect("USERPROFILE is set");
-            println!("HOME={}", home.to_string_lossy());
-            println!("USERPROFILE={}", userprofile.to_string_lossy());
+        match env::var(HELPER_MODE).as_deref() {
+            Ok("environment") => {
+                let home = env::var_os("HOME").expect("HOME is set");
+                let userprofile = env::var_os("USERPROFILE").expect("USERPROFILE is set");
+                println!("HOME={}", home.to_string_lossy());
+                println!("USERPROFILE={}", userprofile.to_string_lossy());
+            }
+            Ok("poll") => {
+                let release =
+                    PathBuf::from(env::var_os(HELPER_POLL_RELEASE).expect("release path"));
+                let deadline = Instant::now() + POLL_TEST_TIMEOUT;
+                while !release.exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "waiting for the parent to release the child"
+                    );
+                    thread::sleep(POLL_INTERVAL);
+                }
+                eprint!("polled");
+            }
+            _ => {}
         }
     }
 
@@ -1346,20 +1365,28 @@ mod tests {
 
     #[test]
     fn nonblocking_poll_observes_child_completion_and_output() {
-        let mut guard =
-            ChildGuard::spawn(platform_marker_command("polled"), Duration::from_secs(5))
-                .expect("spawn polled child");
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let home = TempHome::new().expect("create a directory for the child release file");
+        let release = home.path().join("release");
+        let mut command = helper_command("poll");
+        command.env(HELPER_POLL_RELEASE, &release);
+        let mut guard = ChildGuard::spawn(command, POLL_TEST_TIMEOUT).expect("spawn polled child");
+        assert!(guard.try_wait().expect("poll live child").is_none());
+        std::fs::write(release, []).expect("release polled child");
+
         let output = loop {
             if let Some(output) = guard.try_wait().expect("poll child") {
                 break output;
             }
-            assert!(Instant::now() < deadline, "poll completion deadline");
-            thread::yield_now();
+            assert!(Instant::now() < guard.deadline, "poll completion deadline");
+            thread::sleep(POLL_INTERVAL);
         };
 
         assert!(output.status.success());
-        assert_eq!(output.stdout, b"polled");
+        assert_eq!(output.stderr, b"polled");
+        assert!(
+            guard.process_id().is_none(),
+            "poll retained a completed child"
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::{io, process::Command};
 
-use rssh_ssh::{SshAuthMethod, encode_posix_remote_command};
+use rssh_ssh::{SshAuthMethod, SshSessionStartup, encode_posix_remote_command};
 
 use crate::options::{Options, Pty, Tool};
 
@@ -74,9 +74,14 @@ pub fn run(options: &Options) -> Result<u8, String> {
             command.arg("-N");
         }
         command.arg("--").arg(options.destination()?);
-        let remote = options.remote_command()?;
-        if !remote.is_empty() {
-            command.arg(encode_posix_remote_command(&remote));
+        match options.startup()? {
+            SshSessionStartup::Command(arguments) => {
+                command.arg(encode_posix_remote_command(&arguments));
+            }
+            SshSessionStartup::CommandLine(line) => {
+                command.arg(line);
+            }
+            SshSessionStartup::Shell | SshSessionStartup::NoShell => {}
         }
     } else {
         command.arg("--").args(&options.operands);

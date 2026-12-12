@@ -80,10 +80,15 @@ fn alias_exec_and_file_transfers_use_the_verified_host_and_preserve_bytes() {
     {
         return;
     }
+    let remote_line = r#"if exist "%SystemRoot%" (echo rssh-win) & exit /b 23"#;
     let server = HermeticSshServer::builder()
         .command(
             "'check' 'two words' 'can'\"'\"'t'",
             rssh_test_support::ssh::CommandResponse::status(b"ok", b"diagnostic", 23),
+        )
+        .command(
+            remote_line,
+            rssh_test_support::ssh::CommandResponse::status(b"rssh-win\r\n", [], 23),
         )
         .start(DEADLINE)
         .unwrap();
@@ -104,6 +109,17 @@ fn alias_exec_and_file_transfers_use_the_verified_host_and_preserve_bytes() {
     );
     assert_eq!(output.stdout, b"ok");
     assert_eq!(output.stderr, b"diagnostic");
+
+    let mut script = cmd(Some("ssh"));
+    script.args(["--command-line", remote_line, "fixture"]);
+    let output = run(script);
+    assert_eq!(
+        output.status.code(),
+        Some(23),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.stdout, b"rssh-win\r\n");
 
     let payload = (0..=255).cycle().take(180_000).collect::<Vec<u8>>();
     fs::create_dir(root.join("source dir")).unwrap();

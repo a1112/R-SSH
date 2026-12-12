@@ -6,8 +6,11 @@ Validated extraction baseline: `c2c515df0e532271abe32aac63c62b91fc75864d`.
 The user authorized the formal repository cutover and publication to
 `a1112/R-SSH` and `a1112/R-Term`. Existing Git ancestry is retained; the split
 changes the current trees and future ownership, not historical commits.
-R-Term defaults to a local terminal with SSH disabled. Its optional adapter
-consumes an immutable Git revision from the public R-SSH repository.
+At the September cutover the optional R-Term adapter consumed an immutable Git
+revision from this repository. R-Term subsequently imported that pinned backend
+into its own project and removed the Git dependency. It maintains its optional
+SSH backend independently. R-SSH owns the standalone CLI and Rust transport
+library.
 
 ## Rollback and evidence
 
@@ -19,7 +22,6 @@ Restore files through a new commit if rollback is needed; do not rewrite shared 
 
 The extraction and optional-SSH Windows matrices passed before promotion.
 Cutover validation receipts are in `H:/project/R-SSH/evidence/formal-split-20260920`.
-New Windows CI validates these repository boundaries; it does not substitute
-for protected cross-platform certification. Linux/macOS native certification
-and Stage 7 certification remain outstanding. A formal split does not turn
-those previous NO-GO findings into passing evidence.
+The Windows CI added at cutover validates the repository boundaries. Protected
+cross-platform certification is tracked separately. At cutover, Linux/macOS
+native certification and Stage 7 certification were still outstanding.

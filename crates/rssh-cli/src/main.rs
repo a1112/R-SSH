@@ -4,6 +4,7 @@ mod terminal;
 
 use std::{
     io::{self, IsTerminal, Read},
+    path::PathBuf,
     sync::mpsc::{self, SyncSender, TrySendError},
     time::Duration,
 };
@@ -15,6 +16,16 @@ use rssh_ssh::{
     SshSessionStartup, run_split_shell_with_stdio, ssh_input_event_channel,
 };
 use rssh_types::TerminalSize;
+
+const DEFAULT_IDENTITIES: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
+
+fn ssh_directory() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir)
+        .map(|home| home.join(".ssh"))
+}
 
 fn read_stdin(sender: &SyncSender<SshInputEvent>) {
     let mut input = io::stdin().lock();
@@ -52,10 +63,10 @@ fn send_resizes(
 }
 
 fn run_native(options: Options) -> Result<u8, String> {
-    let command = options.remote_command()?;
+    let startup = options.startup()?;
     let stdin_tty = io::stdin().is_terminal();
     let pty = match options.pty {
-        Pty::Auto => command.is_empty() && stdin_tty,
+        Pty::Auto => matches!(startup, SshSessionStartup::Shell) && stdin_tty,
         Pty::Force => true,
         Pty::Disable => false,
     };
@@ -70,23 +81,20 @@ fn run_native(options: Options) -> Result<u8, String> {
         .unwrap_or(host);
     let config = SshSessionConfig::try_new(host, options.port.unwrap_or(22), user, size)
         .map_err(|e| e.to_string())?;
-    let mut request = SshConnectRequest::new(config, options.auth.unwrap_or(SshAuthMethod::Agent));
-    if !command.is_empty() {
-        request =
-            request.with_startup(SshSessionStartup::command(command).map_err(|e| e.to_string())?);
-    }
+    let request = SshConnectRequest::new(config, options.auth.unwrap_or(SshAuthMethod::Agent))
+        .with_startup(startup);
+    let ssh_directory = ssh_directory();
     let known_hosts = options
         .known_hosts
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|path| !path.is_empty())
-                .map(std::path::PathBuf::from)
-                .or_else(std::env::home_dir)
-                .map(|home| home.join(".ssh/known_hosts"))
-        })
+        .or_else(|| ssh_directory.as_ref().map(|path| path.join("known_hosts")))
         .ok_or("home unavailable; supply --known-hosts")?;
+    let identities = ssh_directory
+        .into_iter()
+        .flat_map(|directory| DEFAULT_IDENTITIES.map(|name| directory.join(name)))
+        .collect();
     let opener = RusshChannelOpener::default()
         .with_known_hosts_path(&known_hosts)
+        .with_agent_identity_fallback(identities)
         .with_host_key_policy(RusshHostKeyPolicy::Prompt)
         .with_host_key_verifier(|challenge: HostKeyChallenge| async move {
             eprintln!(

@@ -406,6 +406,8 @@ pub enum SshSessionStartup {
     /// syntax such as pipelines or redirections in this vector and expect it
     /// to be interpreted.
     Command(Vec<String>),
+    /// Send a command line as written for interpretation by the remote shell.
+    CommandLine(String),
     NoShell,
 }
 
@@ -423,6 +425,19 @@ impl SshSessionStartup {
         }
 
         Ok(Self::Command(command))
+    }
+
+    /// Creates a startup request for an already formatted remote command line.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SshStartupError::EmptyCommand`] when the line is blank.
+    pub fn command_line(command: impl Into<String>) -> Result<Self, SshStartupError> {
+        let command = command.into();
+        if command.trim().is_empty() {
+            return Err(SshStartupError::EmptyCommand);
+        }
+        Ok(Self::CommandLine(command))
     }
 }
 
@@ -697,9 +712,10 @@ pub trait SshShellReader: Send {
         }
     }
 
-    /// Reads one chunk and identifies its SSH output stream. The default
-    /// preserves a legacy reader's drain-on-close behavior. Native backends
-    /// can observe cancellation while waiting for the next packet.
+    /// Reads one chunk and identifies its SSH output stream for the split
+    /// runner. The default preserves a legacy reader's drain-on-close
+    /// behavior. Override this method to provide cancellable output or to
+    /// distinguish stdout from stderr.
     ///
     /// # Errors
     ///
@@ -1032,9 +1048,9 @@ impl SshChannelOpenPlan {
     #[must_use]
     pub fn from_request(request: &SshConnectRequest) -> Self {
         let pty_size = match request.startup {
-            SshSessionStartup::Shell | SshSessionStartup::Command(_) => {
-                Some(request.config.initial_size)
-            }
+            SshSessionStartup::Shell
+            | SshSessionStartup::Command(_)
+            | SshSessionStartup::CommandLine(_) => Some(request.config.initial_size),
             SshSessionStartup::NoShell => None,
         };
 
@@ -1300,39 +1316,31 @@ pub fn run_split_shell_with_stdio(
                 pump_input_events(&input, &writer_cancellation, writer.as_mut())
             }))
             .unwrap_or_else(|_| Err(SshSessionError::new("SSH input pump panicked")));
-            let closed_on_error = input_result.is_err();
-            if closed_on_error {
+            if input_result.is_err() {
                 writer_cancellation.cancel();
             }
-            let emergency_close_result = closed_on_error.then(|| writer.close());
-            (
-                writer,
-                input_result,
-                closed_on_error,
-                emergency_close_result,
-            )
+            // A blocking reader may need the channel close to wake up.
+            let close_result = writer_cancellation.is_cancelled().then(|| writer.close());
+            (writer, input_result, close_result)
         });
 
         let mut output_bytes = 0;
-        let output_result = copy_session_to_output(
-            reader.as_mut(),
-            output,
-            stderr,
-            &mut output_bytes,
-            &cancellation,
-        );
+        let output_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            copy_session_to_output(
+                reader.as_mut(),
+                output,
+                stderr,
+                &mut output_bytes,
+                &cancellation,
+            )
+        }))
+        .unwrap_or_else(|_| Err(SshSessionError::new("SSH output pump panicked")));
         cancellation.cancel();
-        let Ok((mut writer, input_result, closed_on_error, emergency_close_result)) =
-            input_pump.join()
-        else {
+        let Ok((mut writer, input_result, close_result)) = input_pump.join() else {
             output_result?;
             return Err(SshSessionError::new("SSH input pump panicked"));
         };
-        let close_result = if closed_on_error {
-            emergency_close_result.unwrap_or(Ok(()))
-        } else {
-            writer.close()
-        };
+        let close_result = close_result.unwrap_or_else(|| writer.close());
 
         output_result?;
         let input_bytes = input_result?;
@@ -1355,10 +1363,11 @@ fn pump_input_events(
         match input.recv_cancellable(cancellation) {
             SshInputPoll::Cancelled => return Ok(input_bytes),
             SshInputPoll::Event(SshInputEvent::Data(bytes)) => {
-                if !write_all_to_shell(writer, &bytes, cancellation)? {
+                let written = write_all_to_shell(writer, &bytes, cancellation)?;
+                input_bytes = input_bytes.saturating_add(written as u64);
+                if written < bytes.len() {
                     return Ok(input_bytes);
                 }
-                input_bytes = input_bytes.saturating_add(bytes.len() as u64);
             }
             SshInputPoll::Event(SshInputEvent::Resize(size)) => {
                 if writer
@@ -1370,7 +1379,6 @@ fn pump_input_events(
             }
             SshInputPoll::Event(SshInputEvent::Cancel) => {
                 cancellation.cancel();
-                writer.close()?;
                 return Ok(input_bytes);
             }
             SshInputPoll::Event(SshInputEvent::Eof) => {
@@ -1388,11 +1396,11 @@ fn write_all_to_shell(
     writer: &mut dyn SshShellWriter,
     bytes: &[u8],
     cancellation: &SshCancellation,
-) -> Result<bool, SshSessionError> {
+) -> Result<usize, SshSessionError> {
     let mut written = 0;
     while written < bytes.len() {
         let Some(next) = writer.write_cancellable(&bytes[written..], cancellation.flag())? else {
-            return Ok(false);
+            break;
         };
         if next == 0 {
             return Err(SshSessionError::new(
@@ -1401,7 +1409,7 @@ fn write_all_to_shell(
         }
         written += next;
     }
-    Ok(true)
+    Ok(written)
 }
 
 fn copy_input_to_legacy_session(
@@ -1589,7 +1597,6 @@ mod tests {
         assert_eq!(input_bytes, 3);
         assert_eq!(state.written, b"abc");
         assert_eq!(state.resized, vec![TerminalSize::new(132, 43)]);
-        assert!(state.closed);
         assert!(cancellation.is_cancelled());
     }
 
@@ -2128,12 +2135,13 @@ mod tests {
                 .unwrap();
         });
 
-        done_rx
+        let outcome = done_rx
             .recv_timeout(Duration::from_millis(250))
             .expect("remote Close did not cancel a blocked writer")
             .unwrap();
         worker.join().unwrap();
         drop(input_tx);
+        assert_eq!(outcome.input_bytes, 1);
         assert!(state.0.lock().unwrap().closed);
     }
 
@@ -2306,6 +2314,59 @@ mod tests {
     }
 
     #[test]
+    fn shell_runner_calls_close_once_on_explicit_cancel() {
+        let state = Arc::new((Mutex::new(FaultState::default()), Condvar::new()));
+        let mut connector = FaultConnector {
+            state: Arc::clone(&state),
+            emit_output: false,
+        };
+        let session = connector
+            .connect(SshConnectRequest::agent(valid_config()))
+            .unwrap();
+        let (input_tx, input_rx) = ssh_input_event_channel(1);
+        input_tx.send(SshInputEvent::Cancel).unwrap();
+
+        let error =
+            super::run_connected_shell_with_events(session, input_rx, &mut io::sink()).unwrap_err();
+        assert_eq!(error.to_string(), "close failure");
+        assert_eq!(state.0.lock().unwrap().close_calls, 1);
+    }
+
+    #[test]
+    fn shell_runner_releases_open_input_after_output_panics() {
+        let state = Arc::new(Mutex::new(MockRunnerState::default()));
+        let mut connector = MockRunnerConnector {
+            state: Arc::clone(&state),
+        };
+        let session = connector
+            .connect(SshConnectRequest::agent(valid_config()))
+            .unwrap();
+        let (input_tx, input_rx) = ssh_input_event_channel(1);
+        let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            done_tx
+                .send(super::run_connected_shell_with_events(
+                    session,
+                    input_rx,
+                    &mut PanickingOutput,
+                ))
+                .unwrap();
+        });
+
+        let outcome = done_rx.recv_timeout(Duration::from_secs(2));
+        drop(input_tx);
+        assert!(
+            worker.join().is_ok(),
+            "output panic escaped the shell runner"
+        );
+        let error = outcome
+            .expect("output panic left the input pump blocked")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "SSH output pump panicked");
+        assert!(state.lock().unwrap().closed);
+    }
+
+    #[test]
     fn shell_runner_prioritizes_output_error_over_input_finish_and_close_errors() {
         let state = Arc::new((Mutex::new(FaultState::default()), Condvar::new()));
         let mut connector = FaultConnector {
@@ -2398,11 +2459,28 @@ mod tests {
         assert!(store.matches("EXAMPLE.com", 22, &key).unwrap());
         assert!(store.matches("example.com", 22, &other).unwrap());
         assert!(!store.matches("example.com", 2200, &key).unwrap());
-        std::fs::write(store.path(), format!("  # comment\n{hashed} {public}\n@revoked *,!safe.test {public}\nsafe.test {public}\n")).unwrap();
+        assert_eq!(
+            store.pinned_key_types("EXAMPLE.com", 22).unwrap(),
+            std::collections::HashSet::from([key.algorithm()])
+        );
+        assert!(
+            store
+                .pinned_key_types("example.com", 2200)
+                .unwrap()
+                .is_empty()
+        );
+        std::fs::write(
+            store.path(),
+            format!("  # comment\n{hashed} {public}\n@revoked *,!safe.test {public}\nsafe.test {public}\n@cert-authority ca.test {public}\ninvalid.test ssh-ed25519 invalid\n"),
+        )
+        .unwrap();
         assert!(store.matches("example.com", 22, &key).is_err());
         assert!(store.learn("example.com", 22, &key).is_err());
         assert!(store.matches("safe.test", 22, &key).unwrap());
         assert!(!store.matches("new.test", 22, &other).unwrap());
+        for host in ["new.test", "ca.test", "invalid.test"] {
+            assert!(store.pinned_key_types(host, 22).unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -3317,7 +3395,10 @@ mod tests {
                     emit_output: self.emit_output,
                     emitted: false,
                 }),
-                Box::new(BlockingWriteWriter { state: self.state }),
+                Box::new(BlockingWriteWriter {
+                    state: self.state,
+                    accepted_prefix: false,
+                }),
             )
         }
     }
@@ -3351,6 +3432,7 @@ mod tests {
 
     struct BlockingWriteWriter {
         state: Arc<(Mutex<BlockingWriteState>, Condvar)>,
+        accepted_prefix: bool,
     }
 
     impl SshShellWriter for BlockingWriteWriter {
@@ -3365,6 +3447,10 @@ mod tests {
             _bytes: &[u8],
             cancelled: &std::sync::atomic::AtomicBool,
         ) -> Result<Option<usize>, super::SshSessionError> {
+            if !self.accepted_prefix {
+                self.accepted_prefix = true;
+                return Ok(Some(1));
+            }
             let (state, wake) = &*self.state;
             {
                 let mut state = state.lock().unwrap();
@@ -3575,6 +3661,7 @@ mod tests {
     struct FaultState {
         finish_called: bool,
         closed: bool,
+        close_calls: usize,
     }
 
     struct FaultConnector {
@@ -3693,9 +3780,23 @@ mod tests {
         }
 
         fn close(&mut self) -> Result<(), super::SshSessionError> {
-            self.state.0.lock().unwrap().closed = true;
+            let mut state = self.state.0.lock().unwrap();
+            state.closed = true;
+            state.close_calls += 1;
             self.state.1.notify_all();
             Err(super::SshSessionError::new("close failure"))
+        }
+    }
+
+    struct PanickingOutput;
+
+    impl io::Write for PanickingOutput {
+        fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+            panic!("synthetic output failure")
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
         }
     }
 

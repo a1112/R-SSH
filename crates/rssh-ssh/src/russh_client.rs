@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     future::Future,
     io::{Read, Write},
     net::TcpStream,
@@ -13,6 +13,7 @@ use std::{
 };
 
 use bytes::{Buf, Bytes};
+use russh::{SshId, keys::ssh_key::Algorithm};
 use tokio::io::AsyncWriteExt;
 
 use crate::{
@@ -359,6 +360,11 @@ impl RusshChannelStartupPlan {
             SshSessionStartup::Command(command) => {
                 requests.push(RusshChannelStartupRequest::Exec {
                     command: encode_posix_remote_command(command),
+                });
+            }
+            SshSessionStartup::CommandLine(command) => {
+                requests.push(RusshChannelStartupRequest::Exec {
+                    command: command.clone(),
                 });
             }
             SshSessionStartup::NoShell => {}
@@ -860,6 +866,7 @@ pub struct RusshChannelOpener {
     known_hosts_path: Option<PathBuf>,
     host_key_verifier: Option<HostKeyVerifier>,
     secret_provider: Option<SecretProvider>,
+    agent_identity_fallback: Vec<PathBuf>,
     phase_reporter: Option<ConnectionPhaseReporter>,
     connection_cancellation: Option<RusshConnectionCancellation>,
     operation_timeout: Duration,
@@ -913,6 +920,7 @@ impl Default for RusshChannelOpener {
             known_hosts_path: None,
             host_key_verifier: None,
             secret_provider: None,
+            agent_identity_fallback: Vec::new(),
             phase_reporter: None,
             connection_cancellation: None,
             operation_timeout: DEFAULT_SSH_OPERATION_TIMEOUT,
@@ -950,6 +958,7 @@ impl RusshChannelOpener {
             known_hosts_path: None,
             host_key_verifier: None,
             secret_provider: None,
+            agent_identity_fallback: Vec::new(),
             phase_reporter: None,
             connection_cancellation: None,
             operation_timeout: DEFAULT_SSH_OPERATION_TIMEOUT,
@@ -1002,8 +1011,17 @@ impl RusshChannelOpener {
         self
     }
 
-    /// Installs a callback that receives connection milestones. The callback
-    /// runs on the async opener task and must remain non-blocking.
+    /// Tries these unencrypted identities when agent authentication does not
+    /// succeed. Missing, encrypted and unreadable files are skipped. Requests
+    /// for an explicit private key or password retain their own auth method.
+    #[must_use]
+    pub fn with_agent_identity_fallback(mut self, identities: Vec<PathBuf>) -> Self {
+        self.agent_identity_fallback = identities;
+        self
+    }
+
+    /// Installs a callback that receives connection milestones. It runs
+    /// synchronously where each phase is reported and must remain non-blocking.
     #[must_use]
     pub fn with_phase_reporter<F>(mut self, reporter: F) -> Self
     where
@@ -1068,6 +1086,16 @@ impl RusshChannelOpener {
     #[must_use]
     pub fn client_config(&self) -> &russh::client::Config {
         self.client_config.as_ref()
+    }
+
+    fn client_config_for_host(&self, host: &str, port: u16) -> Arc<russh::client::Config> {
+        let Some(pinned_types) = RusshKnownHosts::for_client(self.known_hosts_path.as_deref())
+            .and_then(|store| store.pinned_key_types(host, port).ok())
+        else {
+            return Arc::clone(&self.client_config);
+        };
+        // These are ordering hints. The handler still checks the negotiated key itself.
+        prefer_pinned_host_keys(&self.client_config, &pinned_types)
     }
 
     #[must_use]
@@ -1198,7 +1226,7 @@ impl RusshChannelOpener {
         tokio::time::timeout(
             self.operation_timeout,
             russh::client::connect(
-                Arc::clone(&self.client_config),
+                self.client_config_for_host(host, port),
                 (host, port),
                 self.handler_for_host(host, port),
             ),
@@ -1221,7 +1249,10 @@ impl RusshChannelOpener {
         auth_plan: &RusshAuthPlan,
     ) -> Result<RusshAuthOutcome, SshSessionError> {
         self.report_phase(SshConnectionPhase::Authenticating);
-        let mut backend = RusshHandleAuthenticationBackend { handle };
+        let mut backend = RusshHandleAuthenticationBackend {
+            handle,
+            agent_identity_fallback: &self.agent_identity_fallback,
+        };
         tokio::time::timeout(
             self.operation_timeout,
             authenticate_auth_plan_with_backend(
@@ -1492,7 +1523,7 @@ impl RusshChannelOpener {
             async {
                 let (host, port) = plan.socket_addr();
                 let mut handle = russh::client::connect(
-                    Arc::clone(&self.client_config),
+                    self.client_config_for_host(host, port),
                     (host, port),
                     self.handler_for_host_with_remote_forward_lifecycle(
                         host,
@@ -1564,6 +1595,62 @@ impl RusshChannelOpener {
     }
 }
 
+fn prefer_pinned_host_keys(
+    config: &Arc<russh::client::Config>,
+    pinned_types: &HashSet<Algorithm>,
+) -> Arc<russh::client::Config> {
+    if pinned_types.is_empty() {
+        return Arc::clone(config);
+    }
+    let mut ordered = config.preferred.key.to_vec();
+    ordered.sort_by_key(|algorithm| match algorithm {
+        // An ssh-rsa public key can be used with either RSA/SHA-2 signature.
+        Algorithm::Rsa { hash: Some(_) } => !pinned_types.contains(&Algorithm::Rsa { hash: None }),
+        Algorithm::Rsa { hash: None } => true,
+        other => !pinned_types.contains(other),
+    });
+    if ordered.as_slice() == config.preferred.key.as_ref() {
+        return Arc::clone(config);
+    }
+
+    // Copy every russh setting when deriving host-specific preferences. Keep
+    // this pattern exhaustive so an added config field requires review.
+    let russh::client::Config {
+        client_id,
+        limits,
+        window_size,
+        maximum_packet_size,
+        channel_buffer_size,
+        preferred,
+        inactivity_timeout,
+        keepalive_interval,
+        keepalive_max,
+        anonymous,
+        gex,
+        nodelay,
+    } = config.as_ref();
+    let client_id = match client_id {
+        SshId::Standard(value) => SshId::Standard(value.clone()),
+        SshId::Raw(value) => SshId::Raw(value.clone()),
+    };
+    let mut preferred = preferred.clone();
+    preferred.key = ordered.into();
+    Arc::new(russh::client::Config {
+        client_id,
+        limits: limits.clone(),
+        window_size: *window_size,
+        maximum_packet_size: *maximum_packet_size,
+        channel_buffer_size: *channel_buffer_size,
+        preferred,
+        inactivity_timeout: *inactivity_timeout,
+        keepalive_interval: *keepalive_interval,
+        keepalive_max: *keepalive_max,
+        anonymous: *anonymous,
+        gex: gex.clone(),
+        nodelay: *nodelay,
+    })
+}
+
 fn validated_remote_forward_bound_port(bound_port: u32) -> Result<u16, SshSessionError> {
     let bound_port_u16 = u16::try_from(bound_port).map_err(|_| {
         SshSessionError::new(format!(
@@ -1593,6 +1680,32 @@ fn resolved_remote_forward_bound_port(
 
 struct RusshHandleAuthenticationBackend<'a> {
     handle: &'a mut russh::client::Handle<RusshClientHandler>,
+    agent_identity_fallback: &'a [PathBuf],
+}
+
+impl RusshHandleAuthenticationBackend<'_> {
+    async fn authenticate_loaded_key(
+        &mut self,
+        username: &str,
+        key: RusshPrivateKeyAuth,
+    ) -> Result<russh::client::AuthResult, SshSessionError> {
+        let rsa_hash = self
+            .handle
+            .best_supported_rsa_hash()
+            .await
+            .map_err(|error| {
+                SshSessionError::new(format!(
+                    "SSH private-key algorithm negotiation failed: {error}"
+                ))
+            })?
+            .flatten();
+        self.handle
+            .authenticate_publickey(username, key.into_private_key_with_hash_alg(rsa_hash))
+            .await
+            .map_err(|error| {
+                SshSessionError::new(format!("SSH private-key authentication failed: {error}"))
+            })
+    }
 }
 
 impl RusshAuthenticationBackend for RusshHandleAuthenticationBackend<'_> {
@@ -1621,27 +1734,26 @@ impl RusshAuthenticationBackend for RusshHandleAuthenticationBackend<'_> {
             let key = RusshPrivateKeyAuth::load(path, passphrase).map_err(|error| {
                 SshSessionError::new(format!("SSH private-key load failed: {error}"))
             })?;
-            let rsa_hash = self
-                .handle
-                .best_supported_rsa_hash()
-                .await
-                .map_err(|error| {
-                    SshSessionError::new(format!(
-                        "SSH private-key algorithm negotiation failed: {error}"
-                    ))
-                })?
-                .flatten();
-            self.handle
-                .authenticate_publickey(username, key.into_private_key_with_hash_alg(rsa_hash))
-                .await
-                .map_err(|error| {
-                    SshSessionError::new(format!("SSH private-key authentication failed: {error}"))
-                })
+            self.authenticate_loaded_key(username, key).await
         })
     }
 
     fn authenticate_agent<'a>(&'a mut self, username: &'a str) -> RusshAuthFuture<'a> {
-        Box::pin(async move { authenticate_agent_with_default_client(self.handle, username).await })
+        Box::pin(async move {
+            let mut outcome = authenticate_agent_with_default_client(self.handle, username).await;
+            for path in self.agent_identity_fallback {
+                if outcome
+                    .as_ref()
+                    .is_ok_and(russh::client::AuthResult::success)
+                {
+                    break;
+                }
+                if let Ok(key) = RusshPrivateKeyAuth::load(path, None) {
+                    outcome = Ok(self.authenticate_loaded_key(username, key).await?);
+                }
+            }
+            outcome
+        })
     }
 }
 
@@ -1773,12 +1885,10 @@ impl russh::client::Handler for RusshClientHandler {
             return Ok(false);
         };
 
-        let path = self
-            .known_hosts_path
-            .clone()
-            .or_else(|| std::env::home_dir().map(|home| home.join(".ssh/known_hosts")));
-        let Some(path) = path else { return Ok(false) };
-        let known_hosts = RusshKnownHosts::new(path);
+        let Some(known_hosts) = RusshKnownHosts::for_client(self.known_hosts_path.as_deref())
+        else {
+            return Ok(false);
+        };
         let status = match known_hosts.matches(host, port, server_public_key) {
             Ok(true) => HostKeyStatus::Known,
             Ok(false) => HostKeyStatus::Unknown,
@@ -2868,6 +2978,61 @@ mod tests {
 
     use super::*;
     use crate::{SshConnectRequest, SshSessionConfig};
+
+    #[test]
+    fn pinned_key_types_prefer_enabled_sha2_algorithms_in_client_order() {
+        let rsa = Algorithm::Rsa { hash: None };
+        let rsa256 = Algorithm::Rsa {
+            hash: Some(russh::keys::HashAlg::Sha256),
+        };
+        let rsa512 = Algorithm::Rsa {
+            hash: Some(russh::keys::HashAlg::Sha512),
+        };
+        let pinned = HashSet::from([rsa.clone()]);
+        let original = [
+            Algorithm::Ed25519,
+            rsa256.clone(),
+            rsa.clone(),
+            rsa512.clone(),
+        ];
+        let config = Arc::new(russh::client::Config {
+            client_id: SshId::Raw("SSH-2.0-fixture\r\n".into()),
+            keepalive_max: 9,
+            nodelay: true,
+            preferred: russh::Preferred {
+                key: original.to_vec().into(),
+                host_key_certificates: vec![Algorithm::Ed25519].into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let ordered = prefer_pinned_host_keys(&config, &pinned);
+        assert_eq!(
+            ordered.preferred.key.as_ref(),
+            [rsa256, rsa512, Algorithm::Ed25519, rsa]
+        );
+        assert_eq!(config.preferred.key.as_ref(), original);
+        assert_eq!(
+            ordered.preferred.host_key_certificates.as_ref(),
+            [Algorithm::Ed25519]
+        );
+        assert!(matches!(&ordered.client_id, SshId::Raw(value) if value == "SSH-2.0-fixture\r\n"));
+        assert_eq!(ordered.keepalive_max, 9);
+        assert!(ordered.nodelay);
+
+        let ed_only = Arc::new(russh::client::Config {
+            preferred: russh::Preferred {
+                key: vec![Algorithm::Ed25519].into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert!(Arc::ptr_eq(
+            &prefer_pinned_host_keys(&ed_only, &pinned),
+            &ed_only
+        ));
+    }
 
     #[test]
     fn lazy_russh_runtime_is_uninitialized_until_first_access_and_bounded() {

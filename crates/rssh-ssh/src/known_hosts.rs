@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -7,7 +8,7 @@ use std::{
 use hmac::{Hmac, KeyInit, Mac};
 use russh::keys::{
     Error,
-    ssh_key::{PublicKey, known_hosts::HostPatterns},
+    ssh_key::{Algorithm, PublicKey, known_hosts::HostPatterns},
 };
 use sha1::Sha1;
 
@@ -27,6 +28,11 @@ impl RusshKnownHosts {
         &self.path
     }
 
+    pub(crate) fn for_client(path: Option<&Path>) -> Option<Self> {
+        path.map(Self::new)
+            .or_else(|| std::env::home_dir().map(|home| Self::new(home.join(".ssh/known_hosts"))))
+    }
+
     /// Checks all pins for an endpoint, including hashed names and revocations.
     ///
     /// # Errors
@@ -34,13 +40,47 @@ impl RusshKnownHosts {
     /// Returns a key error for a changed or revoked key, or an I/O or format error.
     pub fn matches(&self, host: &str, port: u16, key: &PublicKey) -> Result<bool, Error> {
         let endpoint = endpoint(host, port)?;
-        let file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(e.into()),
+        let Some(file) = self.open_existing()? else {
+            return Ok(false);
         };
         file.lock_shared()?;
         check(BufReader::new(file), &endpoint, key)
+    }
+
+    pub(crate) fn pinned_key_types(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> Result<HashSet<Algorithm>, Error> {
+        let endpoint = endpoint(host, port)?;
+        let mut types = HashSet::new();
+        if !self.path.is_file() {
+            return Ok(types);
+        }
+        if let Some(file) = self.open_existing()? {
+            // Negotiation hints can be skipped while another process writes the file.
+            file.try_lock_shared().map_err(io::Error::from)?;
+            visit_matching_records(BufReader::new(file), &endpoint, |record| {
+                if record.marker.is_none()
+                    && let Ok(key) = russh::keys::parse_public_key_base64(record.encoded)
+                {
+                    let algorithm = key.algorithm();
+                    if algorithm.as_str() == record.algorithm {
+                        types.insert(algorithm);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(types)
+    }
+
+    fn open_existing(&self) -> Result<Option<File>, Error> {
+        match File::open(&self.path) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Appends a new pin after rechecking the file under an exclusive lock.
@@ -106,6 +146,40 @@ fn endpoint(host: &str, port: u16) -> Result<String, Error> {
 fn check(reader: impl BufRead, endpoint: &str, key: &PublicKey) -> Result<bool, Error> {
     let mut first_record = None;
     let mut trusted = false;
+    let algorithm = key.algorithm();
+    visit_matching_records(reader, endpoint, |record| {
+        if record.marker != Some("@revoked") {
+            first_record.get_or_insert(record.line);
+        }
+        if record.marker == Some("@cert-authority") || record.algorithm != algorithm.as_str() {
+            return Ok(());
+        }
+        if russh::keys::parse_public_key_base64(record.encoded)?.key_data() == key.key_data() {
+            if record.marker == Some("@revoked") {
+                return Err(Error::KeyChanged { line: record.line });
+            }
+            trusted = true;
+        }
+        Ok(())
+    })?;
+    match (trusted, first_record) {
+        (false, Some(line)) => Err(Error::KeyChanged { line }),
+        _ => Ok(trusted),
+    }
+}
+
+struct KnownHostRecord<'a> {
+    line: usize,
+    marker: Option<&'a str>,
+    algorithm: &'a str,
+    encoded: &'a str,
+}
+
+fn visit_matching_records(
+    reader: impl BufRead,
+    endpoint: &str,
+    mut visit: impl FnMut(KnownHostRecord<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
     for (index, line) in reader.split(b'\n').enumerate() {
         let line = line?;
         let text = String::from_utf8_lossy(&line);
@@ -122,30 +196,19 @@ fn check(reader: impl BufRead, endpoint: &str, key: &PublicKey) -> Result<bool, 
         if !matches_endpoint(patterns, endpoint)? {
             continue;
         }
-        if marker != Some("@revoked") {
-            first_record.get_or_insert(index + 1);
-        }
         let algorithm = fields.next().ok_or(Error::CouldNotReadKey)?;
         let encoded = fields.next().ok_or(Error::CouldNotReadKey)?;
-        match marker {
-            Some("@cert-authority") => continue,
-            Some("@revoked") | None => {}
-            _ => return Err(Error::InvalidParameters),
+        if !matches!(marker, None | Some("@cert-authority" | "@revoked")) {
+            return Err(Error::InvalidParameters);
         }
-        if algorithm != key.algorithm().as_str() {
-            continue;
-        }
-        if russh::keys::parse_public_key_base64(encoded)?.key_data() == key.key_data() {
-            if marker.is_some() {
-                return Err(Error::KeyChanged { line: index + 1 });
-            }
-            trusted = true;
-        }
+        visit(KnownHostRecord {
+            line: index + 1,
+            marker,
+            algorithm,
+            encoded,
+        })?;
     }
-    match (trusted, first_record) {
-        (false, Some(line)) => Err(Error::KeyChanged { line }),
-        _ => Ok(trusted),
-    }
+    Ok(())
 }
 
 fn matches_endpoint(patterns: &str, endpoint: &str) -> Result<bool, Error> {

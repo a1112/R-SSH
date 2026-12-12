@@ -17,7 +17,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace --all-targets -j 2
-      - run: cargo build --locked -j 2
+      - name: Test the release CLI with Windows OpenSSH
+        run: cargo test --release --locked -p rssh-cli --tests -j 2
   unix:
     name: ${{ matrix.os }}
     strategy:

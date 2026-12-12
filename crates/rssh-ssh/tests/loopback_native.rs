@@ -528,6 +528,34 @@ fn isolated_openssh_sshd_launcher_declares_hardened_effective_configuration_chec
     );
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn isolated_openssh_sshd_launcher_preserves_preexisting_state() {
+    use std::{fs, process::Command};
+
+    use rssh_test_support::{ChildGuard, TempHome};
+
+    let directory = TempHome::new().unwrap();
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/ci/openssh-sshd.sh");
+    let authorized = directory.path().join("authorized_keys");
+    let hosts = directory.path().join("known_hosts");
+    fs::write(&authorized, b"existing authorized keys\n").unwrap();
+    fs::write(&hosts, b"existing host pins\n").unwrap();
+    let mut command = Command::new("bash");
+    command.arg(script).arg(directory.path()).arg("22222");
+    let output = ChildGuard::spawn(command, DEADLINE)
+        .unwrap()
+        .wait()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(73));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("fixture state already contains"));
+    assert_eq!(fs::read(authorized).unwrap(), b"existing authorized keys\n");
+    assert_eq!(fs::read(hosts).unwrap(), b"existing host pins\n");
+    assert!(!directory.path().join("host_key").exists());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn native_client_interoperates_with_an_isolated_real_openssh_sshd() {

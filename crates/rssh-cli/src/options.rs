@@ -2,7 +2,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use lexopt::Arg::{Long, Short, Value};
-use rssh_ssh::SshAuthMethod;
+use rssh_ssh::{SshAuthMethod, SshSessionStartup};
 
 pub const HELP: &str = "\
 rssh [OPTIONS] [USER@]HOST [COMMAND [ARG ...]]
@@ -14,6 +14,7 @@ rssh sftp [OPTIONS] [USER@]HOST[:PATH]
   -i FILE           Authenticate with a private key
   --password        Prompt for a password at the terminal
   --known-hosts FILE  Verify the host against this file
+  --command-line LINE  Send one command line to the remote shell as written
   -t, -T            Force or disable a remote PTY
   -F FILE           Read an OpenSSH client configuration
   -l USER           Select a login user with OpenSSH
@@ -29,7 +30,8 @@ rssh sftp [OPTIONS] [USER@]HOST[:PATH]
 Explicit USER@HOST sessions use the native SSH client. Bare aliases, the ssh
 subcommand, -F and forwarding use system OpenSSH. File transfers use scp or
 sftp from PATH. Unknown or changed host keys are rejected. Command arguments
-are literal POSIX argv. Use sh -c '...' for remote shell syntax.";
+are literal POSIX argv. Use --command-line for a Windows remote shell or
+to send shell syntax directly.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tool {
@@ -66,6 +68,7 @@ pub struct Options {
     pub auth: Option<SshAuthMethod>,
     pub pty: Pty,
     pub no_shell: bool,
+    command_line: Option<String>,
     pub tool_args: Vec<OsString>,
     pub operands: Vec<OsString>,
 }
@@ -94,6 +97,15 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
                 return Ok(None);
             }
             Long("known-hosts") => options.known_hosts = Some(value(&mut parser)?.into()),
+            Long("command-line") if options.tool == Tool::Ssh => {
+                let line = value(&mut parser)?
+                    .into_string()
+                    .map_err(|_| "remote command must be valid UTF-8")?;
+                if line.trim().is_empty() {
+                    return Err("SSH remote command cannot be empty".into());
+                }
+                options.command_line = Some(line);
+            }
             Short('p') if options.tool == Tool::Ssh => {
                 options.port = Some(port(&value(&mut parser)?)?);
             }
@@ -141,34 +153,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Options>
             other => return Err(other.unexpected().to_string()),
         }
     }
-    match options.tool {
-        Tool::Ssh => {
-            let destination = options.destination()?;
-            if destination.is_empty()
-                || destination.starts_with('-')
-                || destination.chars().any(char::is_control)
-            {
-                return Err("invalid SSH destination".into());
-            }
-            if let Some((user, host)) = destination.rsplit_once('@') {
-                if user.is_empty() || host.is_empty() {
-                    return Err("empty user or host".into());
-                }
-            } else {
-                options.system = true;
-            }
-            if options.no_shell && options.operands.len() > 1 {
-                return Err("-N cannot be combined with a remote command".into());
-            }
-        }
-        Tool::Scp if options.operands.len() < 2 => {
-            return Err("scp requires source and target paths".into());
-        }
-        Tool::Sftp if options.operands.len() != 1 => {
-            return Err("sftp requires one destination".into());
-        }
-        _ => {}
-    }
+    options.validate()?;
     Ok(Some(options))
 }
 
@@ -189,6 +174,44 @@ fn port(value: &OsStr) -> Result<u16, String> {
 }
 
 impl Options {
+    fn validate(&mut self) -> Result<(), String> {
+        match self.tool {
+            Tool::Ssh => {
+                let destination = self.destination()?;
+                if destination.is_empty()
+                    || destination.starts_with('-')
+                    || destination.chars().any(char::is_control)
+                {
+                    return Err("invalid SSH destination".into());
+                }
+                if let Some((user, host)) = destination.rsplit_once('@') {
+                    if user.is_empty() || host.is_empty() {
+                        return Err("empty user or host".into());
+                    }
+                } else {
+                    self.system = true;
+                }
+                if self.no_shell && (self.operands.len() > 1 || self.command_line.is_some()) {
+                    return Err("-N cannot be combined with a remote command".into());
+                }
+                if self.operands.len() > 1 && self.command_line.is_some() {
+                    return Err(
+                        "--command-line cannot be combined with positional command arguments"
+                            .into(),
+                    );
+                }
+            }
+            Tool::Scp if self.operands.len() < 2 => {
+                return Err("scp requires source and target paths".into());
+            }
+            Tool::Sftp if self.operands.len() != 1 => {
+                return Err("sftp requires one destination".into());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub fn destination(&self) -> Result<&str, String> {
         self.operands
             .first()
@@ -197,7 +220,20 @@ impl Options {
             .ok_or_else(|| "SSH destination must be valid UTF-8".into())
     }
 
-    pub fn remote_command(&self) -> Result<Vec<String>, String> {
+    pub fn startup(&self) -> Result<SshSessionStartup, String> {
+        if self.no_shell {
+            return Ok(SshSessionStartup::NoShell);
+        }
+        if let Some(line) = &self.command_line {
+            return SshSessionStartup::command_line(line.clone()).map_err(|e| e.to_string());
+        }
+        if self.operands.len() == 1 {
+            return Ok(SshSessionStartup::Shell);
+        }
+        SshSessionStartup::command(self.remote_command()?).map_err(|e| e.to_string())
+    }
+
+    fn remote_command(&self) -> Result<Vec<String>, String> {
         self.operands
             .iter()
             .skip(1)
@@ -227,6 +263,10 @@ mod tests {
             &["@host"],
             &["user@"],
             &["-N", "u@h", "cmd"],
+            &["-N", "--command-line", "dir", "u@h"],
+            &["--command-line", "dir", "u@h", "cmd"],
+            &["--command-line", " ", "u@h"],
+            &["scp", "--command-line", "dir", "file", "u@h:"],
             &["scp", "-r", "file"],
             &["sftp", "host", "extra"],
         ] {
