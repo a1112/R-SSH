@@ -426,23 +426,27 @@ impl RusshChannelStartupPlan {
 /// Quotes literal argv for a POSIX remote login shell.
 #[must_use]
 pub fn encode_posix_remote_command(arguments: &[String]) -> String {
-    arguments
-        .iter()
-        .map(|argument| {
-            let mut quoted = String::with_capacity(argument.len() + 2);
-            quoted.push('\'');
-            for character in argument.chars() {
-                if character == '\'' {
-                    quoted.push_str("'\"'\"'");
-                } else {
-                    quoted.push(character);
-                }
+    // Reserve two quotes and a separator per argument. Escapes can grow the buffer.
+    let capacity = arguments.iter().map(|arg| arg.len() + 3).sum();
+    let mut command = String::with_capacity(capacity);
+    for argument in arguments {
+        if !command.is_empty() {
+            command.push(' ');
+        }
+        command.push('\'');
+        let first_quote = argument.find('\'').unwrap_or(argument.len());
+        let (plain, rest) = argument.split_at(first_quote);
+        command.push_str(plain);
+        for character in rest.chars() {
+            if character == '\'' {
+                command.push_str("'\"'\"'");
+            } else {
+                command.push(character);
             }
-            quoted.push('\'');
-            quoted
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        }
+        command.push('\'');
+    }
+    command
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
