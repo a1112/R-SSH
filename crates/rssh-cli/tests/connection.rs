@@ -102,6 +102,24 @@ fn native_cli_uses_a_default_key_when_the_agent_is_unavailable() {
 }
 
 #[test]
+fn native_cli_preserves_literal_command_arguments() {
+    let server = HermeticSshServer::builder()
+        .command(
+            r#"'trial-status' '' 'two words' '中'"'"''"'"'文' '-N'"#,
+            CommandResponse::status(b"literal argv", [], 23),
+        )
+        .start(DEADLINE)
+        .unwrap();
+    let mut client = command(&server);
+    client.args(["", "two words", "中''文", "-N"]);
+    let output = ChildGuard::spawn(client, DEADLINE).unwrap().wait().unwrap();
+    assert_eq!(output.status.code(), Some(23), "{output:?}");
+    assert_eq!(output.stdout, b"literal argv");
+    assert!(output.stderr.is_empty());
+    server.stop(DEADLINE).unwrap();
+}
+
+#[test]
 fn native_cli_sends_a_verbatim_command_line_and_returns_the_exit_code() {
     let remote = r#"if exist "%SystemRoot%" (echo rssh-win) & exit /b 23"#;
     let server = HermeticSshServer::builder()
